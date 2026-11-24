@@ -49,7 +49,7 @@ func TestClient_CreateProxyWebsite_Success(t *testing.T) {
 		err := json.NewDecoder(req.Body).Decode(&payload)
 		require.NoError(t, err)
 
-		require.Equal(t, "drive", payload["primaryDomain"])
+		require.Equal(t, "drive.335356119.xyz", payload["primaryDomain"])
 		require.Equal(t, "proxy", payload["type"])
 		require.Equal(t, "http://192.168.8.11:8666", payload["proxy"])
 
@@ -59,13 +59,33 @@ func TestClient_CreateProxyWebsite_Success(t *testing.T) {
 
 		d0 := domains[0].(map[string]any)
 		require.Equal(t, float64(30004), d0["port"])
+		require.Equal(t, "drive.335356119.xyz", d0["domain"])
+		require.Equal(t, true, payload["enableSSL"])
 
 		return response(http.StatusOK, `{"code":200,"message":"success","data":{"id":10}}`), nil
 	}))
 
-	id, err := client.CreateProxyWebsite("drive", "http://192.168.8.11:8666", 30004, true, 16)
+	id, err := client.CreateProxyWebsite("drive", "drive.335356119.xyz", "http://192.168.8.11:8666", 30004, true, 16)
 	require.NoError(t, err)
 	require.Equal(t, 10, id)
+}
+
+func TestClient_CreateProxyWebsite_PrivateIP_SafetyGuard(t *testing.T) {
+	// Guard against HSTS pollution: when a private LAN IP is passed, enableSSL must be forced to false
+	client := newTestClient(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		var payload map[string]any
+		err := json.NewDecoder(req.Body).Decode(&payload)
+		require.NoError(t, err)
+
+		require.Equal(t, "192.168.8.11", payload["primaryDomain"])
+		require.NotEqual(t, true, payload["enableSSL"], "SSL must not be enabled for private LAN IPs to prevent HSTS pollution")
+
+		return response(http.StatusOK, `{"code":200,"message":"success","data":{"id":11}}`), nil
+	}))
+
+	id, err := client.CreateProxyWebsite("lan_site", "192.168.8.11", "http://127.0.0.1:8080", 30009, true, 0)
+	require.NoError(t, err)
+	require.Equal(t, 11, id)
 }
 
 func TestClient_CreateWebsite_returnsErrorOnInvalidJSON(t *testing.T) {

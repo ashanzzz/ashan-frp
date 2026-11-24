@@ -5,7 +5,11 @@ All notable changes to the Ashan FRP project will be documented in this file.
 ## [Unreleased]
 
 ### Security
+- **Private LAN IP HSTS Anti-Contamination Guard**: Implemented strict safety guard in `internal/integration/onepanel/client.go` to forbid binding private intranet IPs (`192.168.x.x`, `10.x.x.x`, `172.16~31.x.x`) to SSL-enabled proxy websites. Previously, 1Panel automatically injected `add_header Strict-Transport-Security "max-age=31536000; includeSubDomains"` into sites bound to `192.168.8.11`, which caused Chromium/Edge browsers to permanently record HSTS for the entire host/IP, irreversibly redirecting (307) all subsequent LAN requests to pure HTTP Docker containers (`:8666`, `:6888`, `:30`, `:3333`) to HTTPS and breaking access with `ERR_SSL_PROTOCOL_ERROR`.
 - **Strict DNS Record Protection**: Strictly enforce that only Cloudflare DNS records created/managed by ashan-frp (records with comments starting with `ashan-frp managed:`) can ever be deleted or updated through the API or UI. Deletion or update of native, 1Panel, or other pre-existing Cloudflare DNS records is forbidden with HTTP 403 `ERR_NOT_MANAGED`. Tunnel deprovisioning in worker runner skips deleting DNS records if their comment does not match the `ashan-frp managed:` prefix.
+
+### Fixed
+- **1Panel Reverse Proxy Public Domain Propagation**: Fixed `provisionTunnel` in `internal/worker/runner.go` to pass the external full domain (`fd`, e.g. `drive.335356119.xyz`) as the website's `primaryDomain` and domain binding instead of defaulting to LAN host IP. Updated `scripts/onepanel_tool.py` and `scripts/onepanel_mcp.py` accordingly.
 
 ### Added
 - **1Panel v2 Custom-Port Reverse Proxy & SSL Integration**: Upgraded the `onepanel` Go integration client to the official 1Panel v2 API contract (`POST /api/v2/websites`, `POST /api/v2/websites/del`, `POST /api/v2/websites/ssl`, `POST /api/v2/websites/search`, `GET /api/v2/dashboard/base/os`) using dynamic HMAC-MD5 timestamp signature authentication (`1Panel-Token: md5("1panel" + KEY + ts)`). Added dedicated custom-port reverse proxy support (`192.168.8.11:3000X`) with Let's Encrypt ACME DNS automation to coordinate with ChmlFrp HTTPS tunnels cleanly without port 443 contention.

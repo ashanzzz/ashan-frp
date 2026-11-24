@@ -90,13 +90,26 @@ def cmd_list_sites(args):
         print(f"[{item.get('id')}] {item.get('alias')} ({item.get('primaryDomain')}) | Port/Remark: {item.get('remark')} | {item.get('status')} | {ssl_info}")
 
 def cmd_create_proxy(args):
+    target_domain = args.primary_domain or args.alias
+    is_private_ip = (
+        target_domain.startswith("192.168.") or
+        target_domain.startswith("10.") or
+        target_domain.startswith("127.") or
+        any(target_domain.startswith(f"172.{i}.") for i in range(16, 32))
+    )
+    enable_ssl = not args.no_ssl
+    if is_private_ip and enable_ssl:
+        print("[SECURITY GUARD] Private LAN IP detected. Forcing SSL to disabled to prevent 1Panel HSTS contamination of LAN host!")
+        enable_ssl = False
+
     print(f"Creating 1Panel proxy website for '{args.alias}'...")
-    print(f" - Local Listening Port: {args.port} (on 192.168.8.11)")
+    print(f" - Domain: {target_domain}")
+    print(f" - Local Listening Port: {args.port}")
     print(f" - Backend Proxy Target: {args.proxy_target}")
-    print(f" - SSL Enabled: {not args.no_ssl} (SSL ID: {args.ssl_id})")
+    print(f" - SSL Enabled: {enable_ssl} (SSL ID: {args.ssl_id})")
 
     payload = {
-        "primaryDomain": args.primary_domain or args.alias,
+        "primaryDomain": target_domain,
         "alias": args.alias,
         "type": "proxy",
         "appType": "installed",
@@ -105,11 +118,11 @@ def cmd_create_proxy(args):
         "proxyType": "",
         "domains": [
             {
-                "domain": "192.168.8.11",
+                "domain": target_domain,
                 "port": args.port
             }
         ],
-        "enableSSL": not args.no_ssl,
+        "enableSSL": enable_ssl,
         "websiteSSLID": args.ssl_id,
         "remark": f"{args.port} {args.alias}"
     }

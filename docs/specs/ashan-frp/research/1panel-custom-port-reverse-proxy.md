@@ -76,7 +76,31 @@
 2. **核心接口清单**：
    - 探活与状态：`GET /api/v2/dashboard/base/os`
    - 网站检索：`POST /api/v2/websites/search`
-   - 反向代理建站：`POST /api/v2/websites`（指定 `domains: [{"domain": "192.168.8.11", "port": 3000X}]` 与 `websiteSSLID`）
+   - 反向代理建站：`POST /api/v2/websites`（指定 `domains: [{"domain": "<public_domain>", "port": 3000X}]` 与 `websiteSSLID`）
    - 证书签发：`POST /api/v2/websites/ssl`（通过 DNS 挑战自动向 Let's Encrypt 申请 EC256 证书）
    - 站点删除：`POST /api/v2/websites/del`（带 `forceDelete: true`）
    - MCP 服务发现与域名绑定：`POST /api/v2/ai/mcp/search` 与 `POST /api/v2/ai/mcp/domain/bind`
+
+---
+
+## 5. 局域网裸 IP 严禁开启 HSTS（跨端口强制 HTTPS 劫持防护）
+
+### 5.1 事故机理与陷阱
+1Panel 在为网站启用 SSL 证书时，默认模板会自动注入：
+```nginx
+add_header Strict-Transport-Security "max-age=31536000; includeSubDomains";
+```
+若反向代理建站将局域网裸 IP（如 `192.168.8.11`）作为域名并启用了 SSL：
+1. 客户端浏览器（Chrome、Edge）一旦访问该反代端口或误敲不带端口的宿主机 80/443，就会接收到针对 `192.168.8.11` 的 HSTS 指令（有效期 1 年）；
+2. 现代浏览器根据 RFC 6797 规范对 Host 实施全局记忆且完全无视端口号；
+3. 后续客户端在同一浏览器中访问同一内网 IP 下的任何纯 HTTP 端口（如 Unraid 管理面 `:30`、Nextcloud `:8666`、ERPNext `:6888`、ashan-frp `:3333`）时，**浏览器会在本地发起 307 Internal Redirect 强制升级为 `https://`**；
+4. 后端纯 HTTP 容器无法进行 TLS 握手，直接导致 `ERR_SSL_PROTOCOL_ERROR` 或白屏瘫痪。
+
+### 5.2 防护规范
+1. **客户端库强制安全守卫**：
+   `internal/integration/onepanel/client.go` 中加入私有 IP 识别校验：凡属于 `192.168.x.x`、`10.x.x.x`、`172.16~31.x.x` 的私有网段，**强制关闭 `enableSSL`**，严禁为其配置 SSL 证书和下发 HSTS。
+2. **建站绑定必须使用公网 FQDN**：
+   FRP 穿透反代建站必须显式传递穿透公网域名（如 `drive.335356119.xyz`）作为 `primaryDomain` 和 `domain`，使 HSTS 仅对该公网域名生效，彻底与局域网 IP 隔离。
+3. **已污染终端恢复路径**：
+   - 服务端：清理 1Panel 容器内所有涉及裸 IP 的 HSTS 响应头并 reload Nginx；
+   - 客户端：在 Edge/Chrome 访问 `edge://net-internals/#hsts`，在 "Delete domain security policies" 中输入 `192.168.8.11` 彻底删除本地记忆。

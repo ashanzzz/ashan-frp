@@ -78,12 +78,47 @@ func validateResponse(body []byte, op string) error {
 }
 
 // CreateProxyWebsite creates a reverse proxy website in 1Panel v2 with a custom port and optional SSL.
-func (c *Client) CreateProxyWebsite(alias, proxyTarget string, listenPort int, enableSSL bool, sslID int) (int, error) {
+// To prevent HSTS contamination of local intranet IP addresses (which causes browsers to auto-upgrade
+// all pure HTTP Docker containers to HTTPS), public FQDNs (domainName) must be used.
+// Intranet IPs (192.168.x.x, 10.x.x.x, 172.x.x.x) must NEVER be bound as SSL-enabled website domains.
+func (c *Client) CreateProxyWebsite(alias, domainName, proxyTarget string, listenPort int, enableSSL bool, sslID int) (int, error) {
 	if listenPort <= 0 {
 		listenPort = 443
 	}
+	targetDomain := strings.TrimSpace(domainName)
+	if targetDomain == "" {
+		targetDomain = alias
+	}
+
+	// Safety Guard: Check if targetDomain is a private LAN IP
+	isPrivateIP := strings.HasPrefix(targetDomain, "192.168.") ||
+		strings.HasPrefix(targetDomain, "10.") ||
+		strings.HasPrefix(targetDomain, "127.") ||
+		strings.HasPrefix(targetDomain, "172.16.") ||
+		strings.HasPrefix(targetDomain, "172.17.") ||
+		strings.HasPrefix(targetDomain, "172.18.") ||
+		strings.HasPrefix(targetDomain, "172.19.") ||
+		strings.HasPrefix(targetDomain, "172.20.") ||
+		strings.HasPrefix(targetDomain, "172.21.") ||
+		strings.HasPrefix(targetDomain, "172.22.") ||
+		strings.HasPrefix(targetDomain, "172.23.") ||
+		strings.HasPrefix(targetDomain, "172.24.") ||
+		strings.HasPrefix(targetDomain, "172.25.") ||
+		strings.HasPrefix(targetDomain, "172.26.") ||
+		strings.HasPrefix(targetDomain, "172.27.") ||
+		strings.HasPrefix(targetDomain, "172.28.") ||
+		strings.HasPrefix(targetDomain, "172.29.") ||
+		strings.HasPrefix(targetDomain, "172.30.") ||
+		strings.HasPrefix(targetDomain, "172.31.")
+
+	// If domain is a private IP, force disable SSL to prevent 1Panel from injecting Strict-Transport-Security
+	// which irreversibly pollutes browser HSTS caches for the entire LAN subnet/host.
+	if isPrivateIP && enableSSL {
+		enableSSL = false
+	}
+
 	payload := domain.OnePanelCreateWebsiteReq{
-		PrimaryDomain:  alias,
+		PrimaryDomain:  targetDomain,
 		Alias:          alias,
 		Type:           "proxy",
 		AppType:        "installed",
@@ -92,7 +127,7 @@ func (c *Client) CreateProxyWebsite(alias, proxyTarget string, listenPort int, e
 		ProxyType:      "",
 		Domains: []domain.OnePanelWebsiteDomain{
 			{
-				Domain: "192.168.8.11",
+				Domain: targetDomain,
 				Port:   listenPort,
 			},
 		},
@@ -150,7 +185,7 @@ func (c *Client) CreateProxyWebsite(alias, proxyTarget string, listenPort int, e
 
 // CreateWebsite provides backwards-compatibility for existing callers.
 func (c *Client) CreateWebsite(domainName, proxyTarget string, enableSSL bool) (int, error) {
-	return c.CreateProxyWebsite(domainName, proxyTarget, 443, enableSSL, 0)
+	return c.CreateProxyWebsite(domainName, domainName, proxyTarget, 443, enableSSL, 0)
 }
 
 // EnableSSL applies or binds an existing SSL certificate to a website.

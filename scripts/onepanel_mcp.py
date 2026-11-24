@@ -118,8 +118,18 @@ def create_custom_port_proxy_website(
     remark: str = ""
 ) -> str:
     """Create a dedicated custom-port reverse-proxy website in 1Panel (e.g. 30004 -> 8666) for ChmlFrp coordination."""
+    target_domain = primary_domain or alias
+    is_private_ip = (
+        target_domain.startswith("192.168.") or
+        target_domain.startswith("10.") or
+        target_domain.startswith("127.") or
+        any(target_domain.startswith(f"172.{i}.") for i in range(16, 32))
+    )
+    if is_private_ip and enable_ssl:
+        enable_ssl = False
+
     payload = {
-        "primaryDomain": primary_domain or alias,
+        "primaryDomain": target_domain,
         "alias": alias,
         "type": "proxy",
         "appType": "installed",
@@ -128,7 +138,7 @@ def create_custom_port_proxy_website(
         "proxyType": "",
         "domains": [
             {
-                "domain": "192.168.8.11",
+                "domain": target_domain,
                 "port": port
             }
         ],
