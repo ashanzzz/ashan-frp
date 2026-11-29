@@ -131,3 +131,26 @@ func TestClient_UpdateTunnel_V2_POST(t *testing.T) {
 	err := client.UpdateTunnel("1001", "drive", "河南多线", "192.168.8.11", "https", 30004, "drive.335356119.xyz", 0)
 	require.NoError(t, err)
 }
+
+// ChmlFrp rejects any remoteport field on http/https tunnels
+// ("在 http/https 类型下不能提供远程端口(remoteport)参数"). Sending it as 0 made every
+// node migration fail upstream while the caller still moved DNS and frpc.
+func TestClient_UpdateTunnel_omitsRemotePortForWebTunnels(t *testing.T) {
+	var bodies []string
+	client := newTestClient(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(req.Body)
+		bodies = append(bodies, string(body))
+		return response(200, `{"code":200,"msg":"ok"}`), nil
+	}))
+
+	require.NoError(t, client.UpdateTunnel("330573", "pw", "南京多线", "192.168.8.11", "https", 30001, "pw.335356119.xyz", 0))
+	require.Len(t, bodies, 1)
+	require.NotContains(t, bodies[0], "remoteport")
+	require.Contains(t, bodies[0], `"node":"南京多线"`)
+	require.Contains(t, bodies[0], `"localport":30001`)
+
+	bodies = nil
+	require.NoError(t, client.UpdateTunnel("330574", "ssh", "南京多线", "192.168.8.11", "tcp", 22, "", 22022))
+	require.Len(t, bodies, 1)
+	require.Contains(t, bodies[0], `"remoteport":22022`)
+}

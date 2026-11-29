@@ -186,11 +186,17 @@ func (w *NodeSyncWorker) SyncChmlFrpNodes() {
 		nameStr := strings.TrimSpace(strings.ToLower(raw.Name))
 		groupStr := strings.TrimSpace(strings.ToLower(raw.NodeGroup))
 
-		// Robust webSupported check for ChmlFrp node capabilities
-		webSupported := raw.HTTPPort > 0 || raw.HTTPSPort > 0 ||
-			strings.Contains(notesStr, "web") || strings.Contains(notesStr, "建站") || strings.Contains(notesStr, "http") ||
-			strings.Contains(areaStr, "建站") || strings.Contains(nameStr, "web") || strings.Contains(nameStr, "建站") ||
-			groupStr == "web"
+		// ChmlFrp's own /node payload is authoritative: web == "yes" means
+		// http/https tunnels may be hosted here. The old port and note
+		// heuristics marked nodes like 成都多线-3 as web-capable and every
+		// https tunnel was rejected with "该节点禁止建站".
+		webSupported := strings.EqualFold(strings.TrimSpace(raw.Web), "yes")
+		if strings.TrimSpace(raw.Web) == "" {
+			webSupported = raw.HTTPPort > 0 || raw.HTTPSPort > 0 ||
+				strings.Contains(notesStr, "web") || strings.Contains(notesStr, "建站") || strings.Contains(notesStr, "http") ||
+				strings.Contains(areaStr, "建站") || strings.Contains(nameStr, "web") || strings.Contains(nameStr, "建站") ||
+				groupStr == "web"
+		}
 
 		notes := strings.TrimSpace(raw.Notes)
 		fangyu := strings.TrimSpace(raw.Fangyu)

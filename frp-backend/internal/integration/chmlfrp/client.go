@@ -384,10 +384,15 @@ func (c *Client) UpdateTunnel(tunnelID string, tunnelName string, node string, l
 		"localip":     localIP,
 		"localport":   localPort,
 		"banddomain":  bandDomain,
-		"remoteport":  remotePort,
 		"encryption":  "false",
 		"compression": "false",
 		"forceHttps":  false,
+	}
+	// ChmlFrp rejects any remoteport field for http/https tunnels
+	// ("在 http/https 类型下不能提供远程端口(remoteport)参数"), so the field must be
+	// omitted entirely rather than sent as 0.
+	if portType != "http" && portType != "https" {
+		payload["remoteport"] = remotePort
 	}
 
 	jsonBytes, err := json.Marshal(payload)

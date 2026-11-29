@@ -57,7 +57,9 @@ type ChmlFrpNode struct {
 	Port      int    `json:"port,omitempty"`
 	RPort     string `json:"rport,omitempty"`
 	UDP       string `json:"udp,omitempty"`
-	Wed       string `json:"wed,omitempty"`
+	// Web is ChmlFrp's authoritative "may this node host http/https tunnels"
+	// flag ("yes"/"no"). Never infer it from port numbers or note text.
+	Web string `json:"web,omitempty"`
 }
 
 type ChmlFrpTunnel struct {

@@ -716,12 +716,18 @@ func (s *FailoverSupervisor) MigrateToNode(targetNode domain.Node, fromNodeName,
 	}
 
 	var migratedTunnels []domain.Tunnel
+	var updateErrs []string
 	for _, t := range tunnels {
 		if fromNodeName == "" || t.ChmlfrpNode == fromNodeName || t.NodeRealIP == fromNodeIP || fromNodeName == "*" {
 			if t.ChmlfrpTunnelID != "" {
 				updErr := chClient.UpdateTunnel(t.ChmlfrpTunnelID, t.ChmlfrpTunnelName, targetNode.DisplayName, t.LocalIP, t.Protocol, t.LocalPort, t.FullDomain, t.RemotePort)
 				if updErr != nil {
-					slog.Error("failover.chmlfrp_update_tunnel_error", "tunnel", t.Name, "error", updErr)
+					// The upstream record did NOT move. Bail out before touching
+					// local state, DNS or frpc: a half-migrated node is worse
+					// than no migration at all (it blackholes every domain).
+					slog.Error("failover.chmlfrp_update_tunnel_error", "tunnel", t.Name, "node", targetNode.DisplayName, "error", updErr)
+					updateErrs = append(updateErrs, fmt.Sprintf("%s: %v", t.Name, updErr))
+					continue
 				}
 			}
 			t.ChmlfrpNode = targetNode.DisplayName
@@ -729,6 +735,13 @@ func (s *FailoverSupervisor) MigrateToNode(targetNode domain.Node, fromNodeName,
 			_ = s.repo.UpdateTunnel(&t)
 			migratedTunnels = append(migratedTunnels, t)
 		}
+	}
+	if len(updateErrs) > 0 {
+		return nil, 0, fmt.Errorf("failover: upstream rejected %d tunnel update(s) on %s: %s",
+			len(updateErrs), targetNode.DisplayName, strings.Join(updateErrs, "; "))
+	}
+	if err := s.verifyUpstreamNode(chClient, targetNode.DisplayName, migratedTunnels); err != nil {
+		return nil, 0, err
 	}
 
 	// Update Cloudflare DNS A records
@@ -921,6 +934,39 @@ func (s *FailoverSupervisor) recordAudit(action, resourceID, outcome, details st
 		Outcome:      outcome,
 		DetailJSON:   details,
 	})
+}
+
+// verifyUpstreamNode re-reads the upstream tunnel list and confirms that the
+// migration really happened. ChmlFrp has silently rejected moves before
+// (remoteport on https tunnels, "该节点禁止建站"), which left DNS and frpc pointing
+// at a node hosting nothing.
+func (s *FailoverSupervisor) verifyUpstreamNode(chClient *chmlfrp.Client, targetNode string, tunnels []domain.Tunnel) error {
+	if len(tunnels) == 0 {
+		return nil
+	}
+	remote, err := chClient.GetTunnels()
+	if err != nil {
+		return fmt.Errorf("failover: cannot verify migration on %s: %w", targetNode, err)
+	}
+	byName := make(map[string]string, len(remote))
+	for _, rt := range remote {
+		byName[strings.TrimPrefix(rt.GetName(), "[ashan-frp]")] = rt.Node
+	}
+	var stuck []string
+	for _, t := range tunnels {
+		got, ok := byName[t.Name]
+		if !ok {
+			stuck = append(stuck, t.Name+"(missing upstream)")
+			continue
+		}
+		if got != "" && got != targetNode {
+			stuck = append(stuck, fmt.Sprintf("%s(still on %s)", t.Name, got))
+		}
+	}
+	if len(stuck) > 0 {
+		return fmt.Errorf("failover: migration to %s incomplete: %s", targetNode, strings.Join(stuck, "; "))
+	}
+	return nil
 }
 
 func (s *FailoverSupervisor) getChmlFrpClient() (*chmlfrp.Client, error) {
