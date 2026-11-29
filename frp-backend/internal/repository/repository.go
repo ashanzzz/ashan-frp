@@ -438,6 +438,32 @@ func (r *Repository) FindNodeByID(id string) (*domain.Node, error) {
 	return &n, nil
 }
 
+// FindNodeByDisplayName resolves a node by its upstream name. ChmlFrp identifies
+// nodes by name, so the sync must not rely on a synthetic ID alone: doing so
+// inserts shadow rows for nodes that already exist under another ID.
+func (r *Repository) FindNodeByDisplayName(name string) (*domain.Node, error) {
+	var n domain.Node
+	err := r.db.Where("display_name = ? OR canonical_name = ?", name, name).
+		// Prefer the populated row so an empty shadow row is never updated.
+		Order("CASE WHEN real_ip IS NULL OR real_ip = '' THEN 1 ELSE 0 END").
+		First(&n).Error
+	if err != nil {
+		return nil, err
+	}
+	n.DeserializeJSON()
+	return &n, nil
+}
+
+// PruneDuplicateNodes deletes shadow rows that share a display_name with a
+// populated node. Duplicates are poisonous: node resolution picks the first
+// name match, and an empty one silently falls back to a hardcoded IP.
+func (r *Repository) PruneDuplicateNodes() error {
+	return r.db.Exec(`DELETE FROM nodes
+		WHERE (real_ip IS NULL OR real_ip = '')
+		  AND (endpoint_url IS NULL OR endpoint_url = '')
+		  AND display_name IN (SELECT display_name FROM nodes WHERE real_ip IS NOT NULL AND real_ip <> '')`).Error
+}
+
 func (r *Repository) UpdateNode(n *domain.Node) error {
 	n.SerializeJSON()
 	return r.db.Save(n).Error

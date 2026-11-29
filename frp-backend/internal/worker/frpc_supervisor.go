@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"strings"
 	"time"
 
 	"ashan-frp/internal/domain"
@@ -161,29 +162,48 @@ func (s *FrpcSupervisor) prepareRenderer(tunnels []domain.Tunnel) {
 	}
 
 	// 2. Discover node server address
+	// Tunnels normally share one node. Pick the majority instead of the first
+	// row so a single stale record cannot drag the whole client to another
+	// node, and surface the inconsistency.
+	nodeCounts := map[string]int{}
 	nodeName := ""
 	for _, t := range tunnels {
-		if t.ChmlfrpNode != "" {
-			nodeName = t.ChmlfrpNode
-			break
+		if t.ChmlfrpNode == "" {
+			continue
 		}
+		nodeCounts[t.ChmlfrpNode]++
+		if nodeCounts[t.ChmlfrpNode] > nodeCounts[nodeName] {
+			nodeName = t.ChmlfrpNode
+		}
+	}
+	if len(nodeCounts) > 1 {
+		slog.Warn("frpc_supervisor.inconsistent_tunnel_nodes", "nodes", nodeCounts, "using", nodeName)
 	}
 	if nodeName != "" {
 		nodes, _ := s.repo.ListNodes(repository.NodeFilter{})
 		for _, n := range nodes {
-			if n.DisplayName == nodeName || n.CanonicalName == nodeName {
-				if n.RealIP != "" {
-					serverAddr = n.RealIP
-				} else if n.EndpointURL != "" {
-					serverAddr = n.EndpointURL
-				}
+			if n.DisplayName != nodeName && n.CanonicalName != nodeName {
+				continue
+			}
+			// Skip shadow rows with no address instead of breaking on them: a
+			// first-match hit on an empty duplicate used to send frpc to a
+			// hardcoded fallback node that hosted no tunnels.
+			if ip := strings.TrimSpace(n.RealIP); ip != "" {
+				serverAddr = ip
+				break
+			}
+			if ep := strings.TrimSpace(n.EndpointURL); ep != "" {
+				serverAddr = ep
 				break
 			}
 		}
 	}
 
 	if serverAddr == "" {
-		serverAddr = "82.156.215.91"
+		// Never silently point frpc at a hardcoded node: if the node cannot be
+		// resolved, keep the previous renderer state and fail loudly instead.
+		slog.Error("frpc_supervisor.node_unresolved", "node", nodeName)
+		return
 	}
 
 	s.mgr.Renderer().SetServer(serverAddr, serverPort, user, authToken)

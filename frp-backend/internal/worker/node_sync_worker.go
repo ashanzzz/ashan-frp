@@ -238,6 +238,12 @@ func (w *NodeSyncWorker) SyncChmlFrpNodes() {
 		}
 
 		existing, _ := w.repo.FindNodeByID(nodeID)
+		if existing == nil {
+			// Older rows are keyed by name (e.g. "北京多线") rather than by the
+			// synthetic "node_chmlfrp_*" ID; without this fallback every sync
+			// inserted a duplicate that shadowed the real node.
+			existing, _ = w.repo.FindNodeByDisplayName(raw.Name)
+		}
 		if existing != nil {
 			existing.DisplayName = raw.Name
 			existing.Notes = notes
@@ -275,6 +281,12 @@ func (w *NodeSyncWorker) SyncChmlFrpNodes() {
 		}
 	}
 	slog.Info("node_sync_worker.synced", "count", len(nodes))
+
+	// Remove shadow rows left behind by the old ID-based upsert. They shadow the
+	// real node during name resolution and silently force a hardcoded server IP.
+	if err := w.repo.PruneDuplicateNodes(); err != nil {
+		slog.Warn("node_sync_worker.prune_duplicates_failed", "error", err)
+	}
 
 	w.EnsureEmergencyBestNodeSelection()
 }

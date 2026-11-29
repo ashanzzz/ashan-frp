@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -77,20 +79,24 @@ func (h *FrpcHandler) prepareRenderer(tunnels []domain.Tunnel) error {
 	if nodeName != "" {
 		nodes, _ := h.repo.ListNodes(repository.NodeFilter{})
 		for _, n := range nodes {
-			if n.DisplayName == nodeName || n.CanonicalName == nodeName {
-				if n.RealIP != "" {
-					serverAddr = n.RealIP
-				} else if n.EndpointURL != "" {
-					serverAddr = n.EndpointURL
-				}
+			if n.DisplayName != nodeName && n.CanonicalName != nodeName {
+				continue
+			}
+			// Skip empty shadow rows instead of breaking on them (see
+			// FrpcSupervisor.prepareRenderer).
+			if ip := strings.TrimSpace(n.RealIP); ip != "" {
+				serverAddr = ip
+				break
+			}
+			if ep := strings.TrimSpace(n.EndpointURL); ep != "" {
+				serverAddr = ep
 				break
 			}
 		}
 	}
 
-	// Default fallback to Beijing Multiline if not resolved
 	if serverAddr == "" {
-		serverAddr = "82.156.215.91"
+		return fmt.Errorf("unable to resolve an address for node %q", nodeName)
 	}
 
 	h.mgr.Renderer().SetServer(serverAddr, serverPort, user, authToken)
