@@ -306,3 +306,41 @@ func searchSubstring(s, substr string) bool {
 	}
 	return false
 }
+
+// Regression: when frpc rotates frpc.log the active file is briefly empty. The
+// old fallback read stdout.log, which still holds output from supervisors that
+// died hours earlier (thousands of stale "connection refused" lines) while the
+// live proxies were healthy.
+func Test_Manager_ReadLogs_skips_stale_stdout_after_rotation(t *testing.T) {
+	renderer := NewConfigRenderer("frp.example.com", 7000, "")
+	workDir := t.TempDir()
+	logDir := filepath.Join(workDir, "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	// Active log is empty (just rotated), the rotated sibling holds the truth,
+	// and stdout.log is stale bait.
+	if err := os.WriteFile(filepath.Join(logDir, "frpc.log"), []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rotated := filepath.Join(logDir, "frpc.20261130-000000.log")
+	if err := os.WriteFile(rotated, []byte("live: start proxy success\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "stdout.log"), []byte("stale: connection refused\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(workDir, renderer)
+	logs, err := mgr.ReadLogs(100)
+	if err != nil {
+		t.Fatalf("ReadLogs: %v", err)
+	}
+	if !contains(logs, "start proxy success") {
+		t.Fatalf("expected the rotated frpc log, got %q", logs)
+	}
+	if contains(logs, "connection refused") {
+		t.Fatalf("stale stdout.log must not be served, got %q", logs)
+	}
+}

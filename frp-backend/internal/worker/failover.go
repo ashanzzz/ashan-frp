@@ -477,8 +477,16 @@ func (s *FailoverSupervisor) ExecuteFailover(failedNode, failedIP string, contin
 			continue
 		}
 
-		summaryLog := fmt.Sprintf("触发自动故障转移：节点 [%s](%s) 判定离线 %d 分钟，已切换至 [%s](%s, 延迟 %dms, 速度 %.1f Mbps)。完成 %d 条隧道迁移、%d 条 Cloudflare 解析同步，5 个核心域名全部验证通过。",
-			failedNode, failedIP, continuousMin, cand.node.DisplayName, cand.node.RealIP, cand.latency, cand.speed, len(migratedTunnels), dnsUpdatedCount)
+		// Say what actually triggered the move. A frpc crash loop rotates away
+		// before the offline threshold is reached, so a blanket "offline N
+		// minutes" line read as a 0-minute (i.e. bogus) decision in the audit.
+		thresholdMin := s.GetSettings().OfflineThresholdMin
+		trigger := fmt.Sprintf("判定离线 %d 分钟（阈值 %d 分钟）", continuousMin, thresholdMin)
+		if continuousMin < thresholdMin {
+			trigger = fmt.Sprintf("frpc 连续启动失败/手动触发（离线 %d 分钟，未达阈值 %d 分钟）", continuousMin, thresholdMin)
+		}
+		summaryLog := fmt.Sprintf("触发自动故障转移：节点 [%s](%s) %s，已切换至 [%s](%s, 延迟 %dms, 速度 %.1f Mbps)。完成 %d 条隧道迁移、%d 条 Cloudflare 解析同步，5 个核心域名全部验证通过。",
+			failedNode, failedIP, trigger, cand.node.DisplayName, cand.node.RealIP, cand.latency, cand.speed, len(migratedTunnels), dnsUpdatedCount)
 
 		s.recordAudit("node.auto_failover", cand.node.DisplayName, "success", summaryLog)
 		s.clearQuarantine(cand.node.DisplayName)

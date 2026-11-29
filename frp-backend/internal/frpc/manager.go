@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -364,14 +365,47 @@ func (m *Manager) GetConfigContent() (string, error) {
 func (m *Manager) ReadLogs(maxLines int) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	logPath := filepath.Join(m.workDir, "logs", "frpc.log")
-	b, err := os.ReadFile(logPath)
-	if err != nil || len(b) == 0 {
-		logPath = filepath.Join(m.workDir, "logs", "stdout.log")
-		b, err = os.ReadFile(logPath)
-		if err != nil || len(b) == 0 {
-			return "暂无 FRPC 运行日志", nil
+	logDir := filepath.Join(m.workDir, "logs")
+
+	// Prefer the live frpc log. frpc rotates it to frpc.<timestamp>.log, which
+	// briefly leaves the active file empty; falling back to stdout.log in that
+	// window showed stale lines from supervisors that died hours earlier (4724
+	// "loginFailExit ... connection refused" entries while every proxy was in
+	// fact healthy). Walk the rotated siblings instead.
+	candidates := []string{filepath.Join(logDir, "frpc.log")}
+	if entries, err := os.ReadDir(logDir); err == nil {
+		var rotated []string
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasPrefix(name, "frpc.") && strings.HasSuffix(name, ".log") && name != "frpc.log" {
+				rotated = append(rotated, filepath.Join(logDir, name))
+			}
 		}
+		sort.Slice(rotated, func(i, j int) bool {
+			si, errI := os.Stat(rotated[i])
+			sj, errJ := os.Stat(rotated[j])
+			if errI != nil || errJ != nil {
+				return errI == nil
+			}
+			return si.ModTime().After(sj.ModTime())
+		})
+		candidates = append(candidates, rotated...)
+	}
+	candidates = append(candidates, filepath.Join(logDir, "stdout.log"))
+
+	var b []byte
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err == nil && len(data) > 0 {
+			b = data
+			break
+		}
+	}
+	if len(b) == 0 {
+		return "暂无 FRPC 运行日志", nil
 	}
 	lines := strings.Split(string(b), "\n")
 	if len(lines) > maxLines {

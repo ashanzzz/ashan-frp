@@ -324,7 +324,12 @@ func (r *Repository) ListPreferredNodes() ([]domain.Node, error) {
 
 func (r *Repository) ListCandidateNodes() ([]domain.Node, error) {
 	var nodes []domain.Node
-	err := r.db.Where("is_preferred_node = ? AND status != ?", false, domain.NodeStatusArchived).Order("latency_ms ASC, updated_at DESC").Find(&nodes).Error
+	// A node without a usable address can never be probed or migrated to; such
+	// rows used to linger as "active" placeholders and polluted the fallback
+	// pool (an empty preferred pool then produced address-less picks).
+	err := r.db.Where("is_preferred_node = ? AND status != ?", false, domain.NodeStatusArchived).
+		Where("((real_ip IS NOT NULL AND real_ip <> '') OR (endpoint_url IS NOT NULL AND endpoint_url <> ''))").
+		Order("latency_ms ASC, updated_at DESC").Find(&nodes).Error
 	return nodes, err
 }
 
