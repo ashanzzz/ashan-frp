@@ -19,6 +19,7 @@ import (
 	"ashan-frp/internal/integration/chmlfrp"
 	"ashan-frp/internal/integration/cloudflare"
 	"ashan-frp/internal/repository"
+	"ashan-frp/internal/service"
 	"ashan-frp/internal/security"
 )
 
@@ -983,7 +984,17 @@ func (s *FailoverSupervisor) getChmlFrpClient() (*chmlfrp.Client, error) {
 	if cErr == nil && cred != nil && cred.EncryptedSecret != "" {
 		if dec, decErr := security.Decrypt(cred.EncryptedSecret, s.key); decErr == nil {
 			oauthMgr := chmlfrp.NewOAuth2Manager()
-			activeToken, updatedPayload, refreshed, _ := oauthMgr.EnsureValidToken(dec)
+			activeToken, updatedPayload, refreshed, refErr := oauthMgr.EnsureValidToken(dec)
+			if refErr != nil {
+				// A revoked/rotated refresh token cannot be refreshed away, and
+				// that is exactly how the multi-day outage started: re-authorize
+				// headlessly instead of waiting for a human to click a link.
+				if data, aErr := service.AutoLoginChmlFrp(s.repo, s.key); aErr == nil {
+					activeToken = data.AccessToken
+				} else {
+					slog.Error("failover.auto_login_failed", "error", aErr)
+				}
+			}
 			if refreshed && len(updatedPayload) > 0 {
 				if enc, encErr := security.Encrypt(updatedPayload, s.key); encErr == nil {
 					cred.EncryptedSecret = enc

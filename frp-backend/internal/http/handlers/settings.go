@@ -17,6 +17,7 @@ import (
 	"ashan-frp/internal/integration/onepanel"
 	"ashan-frp/internal/observability"
 	"ashan-frp/internal/repository"
+	"ashan-frp/internal/service"
 	"ashan-frp/internal/security"
 )
 
@@ -357,6 +358,58 @@ func (h *SettingsHandler) PollChmlFrpOAuth(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, domain.ResponseEnvelope{Data: map[string]any{"status": "pending"}})
+}
+
+func (h *SettingsHandler) GetChmlFrpAccount(c *gin.Context) {
+	cred, err := h.repo.FindCredentialByProvider("chmlfrp_account")
+	if err != nil || cred == nil {
+		c.JSON(http.StatusOK, domain.ResponseEnvelope{Data: map[string]any{"has_account": false}})
+		return
+	}
+	c.JSON(http.StatusOK, domain.ResponseEnvelope{Data: map[string]any{
+		"has_account":   true,
+		"username":      cred.Identifier,
+		"updated_at":    cred.UpdatedAt,
+		"last_verified": cred.LastVerifiedAt,
+		"last_error":    cred.LastError,
+	}})
+}
+
+func (h *SettingsHandler) ConfigureChmlFrpAccount(c *gin.Context) {
+	var req struct {
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		TOTPSecret string `json:"totp_secret"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, domain.ResponseEnvelope{Error: &domain.APIError{Code: "INVALID_REQUEST", Message: err.Error()}})
+		return
+	}
+	if strings.TrimSpace(req.Username) == "" || strings.TrimSpace(req.Password) == "" {
+		c.JSON(http.StatusBadRequest, domain.ResponseEnvelope{Error: &domain.APIError{Code: "INVALID_REQUEST", Message: "username and password are required"}})
+		return
+	}
+	payload, err := chmlfrp.EncodeAccountPassword(req.Password, req.TOTPSecret)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, domain.ResponseEnvelope{Error: &domain.APIError{Code: "ENCODE_FAILED", Message: err.Error()}})
+		return
+	}
+	h.upsertCredential(c, "chmlfrp_account", req.Username, string(payload))
+	c.JSON(http.StatusOK, domain.ResponseEnvelope{Data: map[string]any{"has_account": true, "username": req.Username}})
+}
+
+func (h *SettingsHandler) AutoLoginChmlFrp(c *gin.Context) {
+	account := service.LoadChmlFrpAccount(h.repo, h.key)
+	if account == nil {
+		c.JSON(http.StatusBadRequest, domain.ResponseEnvelope{Error: &domain.APIError{Code: "ACCOUNT_NOT_CONFIGURED", Message: "chmlfrp account credentials not configured"}})
+		return
+	}
+	tokenData, err := service.AutoLoginChmlFrp(h.repo, h.key)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, domain.ResponseEnvelope{Error: &domain.APIError{Code: "AUTO_LOGIN_FAILED", Message: err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, domain.ResponseEnvelope{Data: map[string]any{"status": "success", "expires_at": tokenData.ExpiresAt}})
 }
 
 type cloudflareVerificationStep struct {

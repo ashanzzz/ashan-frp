@@ -10,6 +10,7 @@ import (
 	"ashan-frp/internal/domain"
 	"ashan-frp/internal/integration/chmlfrp"
 	"ashan-frp/internal/repository"
+	"ashan-frp/internal/service"
 	"ashan-frp/internal/security"
 )
 
@@ -167,6 +168,17 @@ func (w *NodeSyncWorker) SyncChmlFrpNodes() {
 					}
 				}
 			}
+		}
+	}
+	if err != nil {
+		// Refresh was not enough (revoked or already-rotated refresh token).
+		// Re-authorize with the stored account password + TOTP and retry once.
+		if tokenData, aErr := service.AutoLoginChmlFrp(w.repo, w.key); aErr == nil {
+			slog.Info("node_sync_worker.auto_login_recovered")
+			client = chmlfrp.NewClient("token", tokenData.AccessToken)
+			nodes, err = client.GetNodes()
+		} else {
+			slog.Error("node_sync_worker.auto_login_failed", "error", aErr)
 		}
 	}
 	if err != nil || len(nodes) == 0 {
