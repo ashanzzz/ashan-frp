@@ -468,7 +468,7 @@ func (s *FailoverSupervisor) ExecuteFailover(failedNode, failedIP string, contin
 		// Only commit when the public endpoints really answer. Phase 1 proves
 		// the new edge serves all five domains directly (no DNS dependency),
 		// phase 2 waits for public DNS to converge on the 60s-TTL records.
-		if _, vErr := s.waitForVerifiedDomains(cand.node.RealIP, 180*time.Second); vErr != nil {
+		if _, _, vErr := s.waitForVerifiedDomains(cand.node.RealIP, 180*time.Second); vErr != nil {
 			failures = append(failures, fmt.Sprintf("%s(公网验证失败: %v)", cand.node.DisplayName, vErr))
 			slog.Warn("failover.candidate_rejected", "node", cand.node.DisplayName, "error", vErr)
 			s.quarantineNode(cand.node.DisplayName, 30*time.Minute)
@@ -672,7 +672,7 @@ func (s *FailoverSupervisor) OptimizeWeeklyBestNode(reason string, force bool) (
 	// Wait for FRPC to connect, register its proxies and for DNS to settle.
 	// A fixed 2s sleep is far too short: it made the previous switch look broken
 	// and triggered a pointless rollback while the migration was still settling.
-	probeResults, vErr := s.waitForVerifiedDomains(bestNode.RealIP, 180*time.Second)
+	probeResults, dnsConverged, vErr := s.waitForVerifiedDomains(bestNode.RealIP, 180*time.Second)
 	if vErr != nil {
 		slog.Error("failover.weekly_optimize_failed_broken_initiating_rollback", "error", vErr)
 		// Automatic Self-Healing Rollback
@@ -693,9 +693,15 @@ func (s *FailoverSupervisor) OptimizeWeeklyBestNode(reason string, force bool) (
 		return &st, fmt.Errorf("%s", rollbackMsg)
 	}
 
-	// Verification succeeded: all 5 domains are 200 OK
-	successLog := fmt.Sprintf("周度节点优选切换圆满成功！已平滑切换至更高性能节点 [%s](%s)，连接延迟 %dms，下载速度 %.1f Mbps（综合性能提升 %.1f%%）。5 大核心公网域名均以 200 OK 正常响应，已同步迁移 %d 条隧道与 %d 条 Cloudflare 解析。",
-		bestNode.DisplayName, bestNode.RealIP, best.latency, best.speed, improvementPct, len(migratedTunnels), dnsCount)
+	// Verification succeeded: edge serves all five domains and the managed A
+	// records point at the new edge. Say exactly that — a still-converging
+	// public resolver must not be reported as "all domains answered 200".
+	verifyNote := "5 大核心公网域名均以 200 OK 正常响应"
+	if !dnsConverged {
+		verifyNote = "新节点边缘已 5/5 接管域名，Cloudflare 5 条 A 解析已核验指向新节点（本机递归缓存仍在过期窗口内，公网/局域网将在 TTL 内自动收敛）"
+	}
+	successLog := fmt.Sprintf("周度节点优选切换圆满成功！已平滑切换至更高性能节点 [%s](%s)，连接延迟 %dms，下载速度 %.1f Mbps（综合性能提升 %.1f%%）。%s，已同步迁移 %d 条隧道与 %d 条 Cloudflare 解析。",
+		bestNode.DisplayName, bestNode.RealIP, best.latency, best.speed, improvementPct, verifyNote, len(migratedTunnels), dnsCount)
 
 	s.recordAudit("node.weekly_optimize_success", bestNode.DisplayName, "success", successLog)
 
@@ -978,7 +984,7 @@ func (s *FailoverSupervisor) verifyManagedDNSRecords(targetIP string) error {
 // dependency). Phase 2 then waits for public DNS to converge on the new A
 // records — managed records now use a 60s TTL, so this normally takes under a
 // minute, while the overall budget tolerates slow recursive resolvers.
-func (s *FailoverSupervisor) waitForVerifiedDomains(nodeIP string, timeout time.Duration) (map[string]bool, error) {
+func (s *FailoverSupervisor) waitForVerifiedDomains(nodeIP string, timeout time.Duration) (map[string]bool, bool, error) {
 	edgeDeadline := time.Now().Add(45 * time.Second)
 	var edgeErr error
 	for {
@@ -987,7 +993,7 @@ func (s *FailoverSupervisor) waitForVerifiedDomains(nodeIP string, timeout time.
 			break
 		}
 		if time.Now().After(edgeDeadline) {
-			return nil, fmt.Errorf("edge verification failed: %w", edgeErr)
+			return nil, false, fmt.Errorf("edge verification failed: %w", edgeErr)
 		}
 		time.Sleep(3 * time.Second)
 	}
@@ -1004,19 +1010,19 @@ func (s *FailoverSupervisor) waitForVerifiedDomains(nodeIP string, timeout time.
 		time.Sleep(3 * time.Second)
 	}
 	if err == nil {
-		return results, nil
+		return results, true, nil
 	}
 	// The edge serves every domain; the only open question is whether DNS was
 	// actually moved. A stale local resolver cache is not a broken switch — but
 	// an un-moved record is. Ask Cloudflare directly.
 	if dnsErr := s.verifyManagedDNSRecords(nodeIP); dnsErr != nil {
-		return results, err
+		return results, false, err
 	}
 	slog.Warn("failover.public_dns_pending_local_cache",
 		"node_ip", nodeIP,
 		"detail", "managed A records already point at the new edge; public probe still served a cached answer",
 		"probe_error", err.Error())
-	return results, nil
+	return results, false, nil
 }
 
 // waitForPublicDomains polls the five production endpoints until they all
