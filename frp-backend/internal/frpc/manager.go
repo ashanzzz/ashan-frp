@@ -44,6 +44,16 @@ type Manager struct {
 	lastHealthcheck     time.Time
 	lastError           string
 
+	// Unexpected-exit tracking. A process that dies right after start (wrong
+	// node, rejected proxy config, refused login) is the strongest signal that
+	// the currently configured server cannot serve us, even when the node still
+	// answers TCP probes.
+	startedAt           time.Time
+	consecutiveFailures int
+	firstFailureAt      time.Time
+	lastFailureAt       time.Time
+	lastExitCode        int
+
 	onStatusChange func(Status, string)
 }
 
@@ -123,6 +133,7 @@ func (m *Manager) Start(ctx context.Context, tunnels []domain.Tunnel) error {
 	}
 
 	m.cmd = cmd
+	m.startedAt = time.Now()
 	m.setStatus(StatusRunning, "process started")
 
 	go m.monitor(procCtx, cmd)
@@ -425,8 +436,36 @@ func (m *Manager) monitor(ctx context.Context, cmd *exec.Cmd) {
 		if cmd.ProcessState != nil {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
+		// A process that survives the grace period proved the current server
+		// works; anything shorter is counted as a consecutive failure so the
+		// failover supervisor can rotate away from a broken node.
+		if !m.startedAt.IsZero() && time.Since(m.startedAt) >= frpcStableRunThreshold {
+			m.consecutiveFailures = 0
+			m.firstFailureAt = time.Time{}
+		} else {
+			m.consecutiveFailures++
+			if m.firstFailureAt.IsZero() {
+				m.firstFailureAt = time.Now()
+			}
+		}
+		m.lastExitCode = exitCode
+		m.lastFailureAt = time.Now()
 		reason := fmt.Sprintf("frpc exited unexpectedly (code %d): %v", exitCode, err)
 		m.setStatus(StatusFailed, reason)
 		log.Printf("[frpc] %s", reason)
 	}
+}
+
+// frpcStableRunThreshold is how long an frpc process must survive before it
+// counts as a healthy run. Shorter lifetimes are treated as failed logins.
+const frpcStableRunThreshold = 60 * time.Second
+
+// FailureStats reports the current streak of unexpected frpc exits.
+// count is the number of consecutive short-lived runs, since is when the
+// streak started (zero when there is no streak) and exitCode is the most
+// recent exit code.
+func (m *Manager) FailureStats() (count int, since time.Time, exitCode int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.consecutiveFailures, m.firstFailureAt, m.lastExitCode
 }

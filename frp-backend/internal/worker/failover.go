@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,10 @@ type FailoverSupervisor struct {
 	candidateBestNode      string
 	candidateBestLatency   int
 	candidateBestSpeedMbps float64
+
+	// quarantine holds nodes that just failed a real switch attempt, so the
+	// next failover does not waste a migration cycle on the same dead end.
+	quarantine map[string]time.Time
 }
 
 // NewFailoverSupervisor creates a new auto-failover supervisor.
@@ -58,7 +63,36 @@ func NewFailoverSupervisor(repo *repository.Repository, frpcMgr *frpc.Manager, k
 		pollInterval: 30 * time.Second,
 		stopCh:       make(chan struct{}),
 		isOnline:     true,
+		quarantine:   make(map[string]time.Time),
 	}
+}
+
+// isQuarantined reports whether a node recently failed a real switch attempt.
+func (s *FailoverSupervisor) isQuarantined(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	until, ok := s.quarantine[name]
+	return ok && time.Now().Before(until)
+}
+
+// quarantineNode parks a node for a while after it failed to serve traffic.
+func (s *FailoverSupervisor) quarantineNode(name string, d time.Duration) {
+	if name == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.quarantine == nil {
+		s.quarantine = make(map[string]time.Time)
+	}
+	s.quarantine[name] = time.Now().Add(d)
+}
+
+// clearQuarantine releases a node that just proved it can serve traffic.
+func (s *FailoverSupervisor) clearQuarantine(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.quarantine, name)
 }
 
 // NewFailoverMonitor preserves backwards compatibility.
@@ -241,16 +275,29 @@ func (s *FailoverSupervisor) CheckHeartbeat() {
 	}
 
 	// 2. Probe connectivity to the active node.
-	// Only the FRPS control port (7000) proves the node can actually carry our
-	// tunnels. Probing port 80 (or trusting the upstream "online" flag) makes a
-	// node whose FRPS is down look healthy while frpc keeps failing with
-	// "connection refused", which silently blocks all failover for days.
+	// A node is only usable when its FRPS control port answers AND the HTTPS
+	// frontend completes a TLS handshake. Port-80 reachability or an upstream
+	// "online" flag is not proof — that shortcut previously hid a dead node for
+	// three days while frpc looped on "connection refused".
 	probeSuccess := false
 	if activeNodeIP != "" {
-		probeSuccess = frpControlPortReachable(activeNodeIP)
+		probeSuccess = nodeCarriesTunnels(activeNodeIP)
 	}
 
-	if probeSuccess {
+	// 2b. Even when the node answers probes, a frpc process that keeps dying
+	// right after start proves the node cannot serve us (refused login,
+	// rejected proxy parameters, wrong node binding). Such failures never heal
+	// by retrying, so rotate away without waiting for the full threshold.
+	frpcFailing := s.frpcFailureStreak()
+	if frpcFailing {
+		slog.Warn("failover.frpc_unhealthy_override",
+			"node", activeNodeName, "ip", activeNodeIP,
+			"probe_success", probeSuccess,
+			"reason", "frpc keeps exiting right after start",
+		)
+	}
+
+	if probeSuccess && !frpcFailing {
 		s.mu.Lock()
 		if !s.isOnline && s.firstOfflineAt != nil {
 			slog.Info("failover.node_recovered_online",
@@ -342,8 +389,13 @@ func (s *FailoverSupervisor) ExecuteFailover(failedNode, failedIP string, contin
 
 	// Test candidates concurrently
 	for _, n := range candidates {
-		// Filter: must support web, must not be the failed node
+		// Filter: must support web, must not be the failed node, and must not
+		// be parked after a recent failed switch attempt.
 		if !n.WebSupported || n.DisplayName == failedNode || n.ID == failedNode || n.RealIP == failedIP {
+			continue
+		}
+		if s.isQuarantined(n.DisplayName) {
+			slog.Info("failover.skip_quarantined_candidate", "node", n.DisplayName)
 			continue
 		}
 		targetIP := n.RealIP
@@ -357,9 +409,10 @@ func (s *FailoverSupervisor) ExecuteFailover(failedNode, failedIP string, contin
 		wg.Add(1)
 		go func(node domain.Node, ip string) {
 			defer wg.Done()
-			// A node that answers on port 80 but has no FRPS on 7000 can never
-			// carry our tunnels, so never let it become a failover candidate.
-			if !frpControlPortReachable(ip) {
+			// A node that answers on 80/443 but cannot accept FRPS control
+			// connections (or whose HTTPS frontend is hung) can never carry
+			// our tunnels — never let it become a failover candidate.
+			if !nodeCarriesTunnels(ip) {
 				return
 			}
 			res := chmlfrp.MeasureNodeSpeed(ip, 80)
@@ -378,49 +431,83 @@ func (s *FailoverSupervisor) ExecuteFailover(failedNode, failedIP string, contin
 		return fmt.Errorf("%s", logMsg)
 	}
 
-	// Sort viable candidates by lowest latency
+	// Rank candidates: lowest latency first, higher throughput as tie-breaker.
 	sort.Slice(viable, func(i, j int) bool {
+		if viable[i].latency == viable[j].latency {
+			return viable[i].speed > viable[j].speed
+		}
 		return viable[i].latency < viable[j].latency
 	})
-	best := viable[0]
-	bestNode := best.node
-	bestLatency := best.latency
 
-	s.mu.Lock()
-	s.candidateBestNode = bestNode.DisplayName
-	s.candidateBestLatency = bestLatency
-	s.candidateBestSpeedMbps = best.speed
-	s.mu.Unlock()
+	original := domain.Node{DisplayName: failedNode, RealIP: failedIP}
+	current := original
+	var failures []string
 
-	slog.Info("failover.best_candidate_selected",
-		"node", bestNode.DisplayName,
-		"ip", bestNode.RealIP,
-		"latency_ms", bestLatency,
-	)
+	for idx, cand := range viable {
+		s.mu.Lock()
+		s.candidateBestNode = cand.node.DisplayName
+		s.candidateBestLatency = cand.latency
+		s.candidateBestSpeedMbps = cand.speed
+		s.mu.Unlock()
 
-	// Step 2 & 3 & 4: Migrate tunnels, DNS, and FRPC
-	migratedTunnels, dnsUpdatedCount, mErr := s.MigrateToNode(bestNode, failedNode, failedIP)
-	if mErr != nil {
-		return mErr
+		slog.Info("failover.trying_candidate",
+			"rank", idx+1, "of", len(viable),
+			"node", cand.node.DisplayName, "ip", cand.node.RealIP,
+			"latency_ms", cand.latency, "speed_mbps", cand.speed)
+
+		// Step 2 & 3 & 4: migrate tunnels, sync DNS, reload FRPC.
+		migratedTunnels, dnsUpdatedCount, mErr := s.MigrateToNode(cand.node, current.DisplayName, current.RealIP)
+		if mErr != nil {
+			failures = append(failures, fmt.Sprintf("%s(迁移失败: %v)", cand.node.DisplayName, mErr))
+			slog.Error("failover.candidate_migration_failed", "node", cand.node.DisplayName, "error", mErr)
+			s.quarantineNode(cand.node.DisplayName, 30*time.Minute)
+			continue
+		}
+
+		// Only commit when the public endpoints really answer. frpc needs a few
+		// seconds to log in and register every proxy, so poll instead of
+		// sleeping once and declaring the node broken prematurely.
+		if _, vErr := s.waitForPublicDomains(45 * time.Second); vErr != nil {
+			failures = append(failures, fmt.Sprintf("%s(公网验证失败: %v)", cand.node.DisplayName, vErr))
+			slog.Warn("failover.candidate_rejected", "node", cand.node.DisplayName, "error", vErr)
+			s.quarantineNode(cand.node.DisplayName, 30*time.Minute)
+			// Tunnels now live on this candidate; the next iteration migrates
+			// from it, so no extra rollback hop is needed.
+			current = cand.node
+			continue
+		}
+
+		summaryLog := fmt.Sprintf("触发自动故障转移：节点 [%s](%s) 判定离线 %d 分钟，已切换至 [%s](%s, 延迟 %dms, 速度 %.1f Mbps)。完成 %d 条隧道迁移、%d 条 Cloudflare 解析同步，5 个核心域名全部验证通过。",
+			failedNode, failedIP, continuousMin, cand.node.DisplayName, cand.node.RealIP, cand.latency, cand.speed, len(migratedTunnels), dnsUpdatedCount)
+
+		s.recordAudit("node.auto_failover", cand.node.DisplayName, "success", summaryLog)
+		s.clearQuarantine(cand.node.DisplayName)
+
+		s.mu.Lock()
+		s.firstOfflineAt = nil
+		s.isOnline = true
+		s.currentTrackedNode = cand.node.DisplayName
+		s.currentTrackedIP = cand.node.RealIP
+		s.lastFailoverAt = &now
+		s.lastFailoverLog = summaryLog
+		s.mu.Unlock()
+
+		slog.Info("failover.completed_successfully", "summary", summaryLog)
+		return nil
 	}
 
-	// Step 5: Save Audit Log, reset firstOfflineAt, update lastFailoverAt
-	summaryLog := fmt.Sprintf("触发自动故障转移：节点 [%s](%s) 持续离线 %d 分钟，系统自动测速并选定最佳健康节点 [%s](%s, 延迟 %dms)。已完成 %d 条隧道迁移与 %d 条 Cloudflare DNS 解析同步，本地 FRPC 守护进程已热重载。",
-		failedNode, failedIP, continuousMin, bestNode.DisplayName, bestNode.RealIP, bestLatency, len(migratedTunnels), dnsUpdatedCount)
+	// Nothing worked: restore the original node so the recorded state stays
+	// coherent, then surface the failure instead of pretending success.
+	if current.DisplayName != original.DisplayName {
+		if _, _, rbErr := s.MigrateToNode(original, current.DisplayName, current.RealIP); rbErr != nil {
+			slog.Error("failover.restore_original_failed", "error", rbErr)
+		}
+	}
+	logMsg := fmt.Sprintf("故障转移失败：节点 [%s](%s) 判定离线 %d 分钟，%d 个候选节点均未通过公网验证：%s",
+		failedNode, failedIP, continuousMin, len(viable), strings.Join(failures, "; "))
 
-	s.recordAudit("node.auto_failover", bestNode.DisplayName, "success", summaryLog)
-
-	s.mu.Lock()
-	s.firstOfflineAt = nil
-	s.isOnline = true
-	s.currentTrackedNode = bestNode.DisplayName
-	s.currentTrackedIP = bestNode.RealIP
-	s.lastFailoverAt = &now
-	s.lastFailoverLog = summaryLog
-	s.mu.Unlock()
-
-	slog.Info("failover.completed_successfully", "summary", summaryLog)
-	return nil
+	s.recordAudit("node.auto_failover_aborted", failedNode, "failed", logMsg)
+	return fmt.Errorf("%s", logMsg)
 }
 
 // OptimizeWeeklyBestNode conducts comprehensive speed tests on candidate nodes (evaluating download speed
@@ -470,6 +557,9 @@ func (s *FailoverSupervisor) OptimizeWeeklyBestNode(reason string, force bool) (
 		if !n.WebSupported {
 			continue
 		}
+		if s.isQuarantined(n.DisplayName) {
+			continue
+		}
 		targetIP := n.RealIP
 		if targetIP == "" {
 			targetIP = n.EndpointURL
@@ -481,8 +571,9 @@ func (s *FailoverSupervisor) OptimizeWeeklyBestNode(reason string, force bool) (
 		wg.Add(1)
 		go func(node domain.Node, ip string) {
 			defer wg.Done()
-			// Never score a node that cannot accept FRPS control connections.
-			if !frpControlPortReachable(ip) {
+			// Never score a node that cannot accept FRPS control connections
+			// or whose HTTPS frontend is hung.
+			if !nodeCarriesTunnels(ip) {
 				return
 			}
 			res := chmlfrp.MeasureNodeSpeed(ip, 80)
@@ -572,20 +663,12 @@ func (s *FailoverSupervisor) OptimizeWeeklyBestNode(reason string, force bool) (
 	// Wait for FRPC to connect, register its proxies and for DNS to settle.
 	// A fixed 2s sleep is far too short: it made the previous switch look broken
 	// and triggered a pointless rollback while the migration was still settling.
-	var probeResults map[string]bool
-	var vErr error
-	deadline := time.Now().Add(45 * time.Second)
-	for {
-		probeResults, vErr = s.VerifyPublicDomains()
-		if vErr == nil || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(3 * time.Second)
-	}
+	probeResults, vErr := s.waitForPublicDomains(45 * time.Second)
 	if vErr != nil {
 		slog.Error("failover.weekly_optimize_failed_broken_initiating_rollback", "error", vErr)
 		// Automatic Self-Healing Rollback
 		_, _, rbErr := s.MigrateToNode(prevNode, bestNode.DisplayName, bestNode.RealIP)
+		s.quarantineNode(bestNode.DisplayName, 30*time.Minute)
 		rollbackMsg := fmt.Sprintf("⚠️ 周度节点切换验证异常（探测失败: %s）。系统已自动启动自愈修复并回滚至原节点 [%s](%s)！回滚结果: %v",
 			vErr.Error(), prevNode.DisplayName, prevNode.RealIP, rbErr)
 		s.recordAudit("node.weekly_optimize_failback", prevNode.DisplayName, "failed", rollbackMsg)
@@ -746,19 +829,85 @@ func (s *FailoverSupervisor) VerifyPublicDomains() (map[string]bool, error) {
 	return results, nil
 }
 
+// frpcFailureStreak reports whether the local frpc keeps dying right after
+// start. Three short-lived runs spanning at least two minutes mean the
+// configured server cannot carry our tunnels, no matter what the node probes
+// say — retrying forever is exactly the deadlock this guard removes.
+func (s *FailoverSupervisor) frpcFailureStreak() bool {
+	if s.frpcMgr == nil {
+		return false
+	}
+	count, since, _ := s.frpcMgr.FailureStats()
+	if count < 3 || since.IsZero() {
+		return false
+	}
+	return time.Since(since) >= 2*time.Minute
+}
+
+// waitForPublicDomains polls the five production endpoints until they all
+// answer or the timeout expires. frpc needs a few seconds to log in and
+// register every proxy, so a single immediate probe is not a valid verdict.
+func (s *FailoverSupervisor) waitForPublicDomains(timeout time.Duration) (map[string]bool, error) {
+	deadline := time.Now().Add(timeout)
+	var results map[string]bool
+	var err error
+	for {
+		results, err = s.VerifyPublicDomains()
+		if err == nil || time.Now().After(deadline) {
+			return results, err
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
 // frpControlPortReachable reports whether a ChmlFrp node accepts FRPS control
-// connections on port 7000. This is the only reliable signal that the node can
-// actually carry tunnels: many nodes answer on 80/443 while their FRPS is down.
+// connections on port 7000. Many nodes answer on 80/443 while their FRPS is
+// down, so this check alone is not enough — see nodeCarriesTunnels.
 func frpControlPortReachable(ip string) bool {
+	return tcpPortOpen(ip, 7000, 3*time.Second)
+}
+
+func tcpPortOpen(ip string, port int, timeout time.Duration) bool {
 	if ip == "" {
 		return false
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "7000"), 3*time.Second)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), timeout)
 	if err != nil {
 		return false
 	}
 	_ = conn.Close()
 	return true
+}
+
+// tlsFrontendAlive reports whether the node's HTTPS frontend actually answers
+// a TLS handshake. A hung frontend still completes the TCP handshake and then
+// stays silent forever, which silently blackholes every https tunnel on that
+// node.
+func tlsFrontendAlive(ip string) bool {
+	return tlsPortAnswers(ip, 443)
+}
+
+func tlsPortAnswers(ip string, port int) bool {
+	if ip == "" {
+		return false
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)), &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         "ashan-frp-probe.invalid",
+	})
+	if err == nil {
+		_ = conn.Close()
+		return true
+	}
+	// A TLS alert (e.g. "unrecognized name") still proves the frontend is alive.
+	return strings.Contains(strings.ToLower(err.Error()), "unrecognized name")
+}
+
+// nodeCarriesTunnels is the minimum bar for a node to be a failover candidate:
+// FRPS control port open AND the HTTPS frontend answering.
+func nodeCarriesTunnels(ip string) bool {
+	return frpControlPortReachable(ip) && tlsFrontendAlive(ip)
 }
 
 func (s *FailoverSupervisor) recordAudit(action, resourceID, outcome, details string) {
