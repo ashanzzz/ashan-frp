@@ -73,11 +73,11 @@ func Test_ConfigRenderer_Render_returns_config_with_enabled_tunnels(t *testing.T
 	if httpProxy.RemotePort != 0 {
 		t.Errorf("expected remote_port 0 for http proxy, got %d", httpProxy.RemotePort)
 	}
-	if !httpProxy.Encryption {
-		t.Error("expected encryption=true")
+	if httpProxy.Encryption {
+		t.Error("expected encryption=false to match the upstream chmlfrp tunnel record")
 	}
-	if !httpProxy.Compression {
-		t.Error("expected compression=true")
+	if httpProxy.Compression {
+		t.Error("expected compression=false to match the upstream chmlfrp tunnel record")
 	}
 
 	// TCP proxy

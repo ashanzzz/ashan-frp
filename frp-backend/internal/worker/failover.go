@@ -240,32 +240,14 @@ func (s *FailoverSupervisor) CheckHeartbeat() {
 		return
 	}
 
-	// 2. Probe connectivity to the active node
+	// 2. Probe connectivity to the active node.
+	// Only the FRPS control port (7000) proves the node can actually carry our
+	// tunnels. Probing port 80 (or trusting the upstream "online" flag) makes a
+	// node whose FRPS is down look healthy while frpc keeps failing with
+	// "connection refused", which silently blocks all failover for days.
 	probeSuccess := false
 	if activeNodeIP != "" {
-		// Probe TCP 7000 (standard ChmlFrp FRP control port)
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(activeNodeIP, "7000"), 3*time.Second)
-		if err == nil {
-			_ = conn.Close()
-			probeSuccess = true
-		} else {
-			// Fallback: probe TCP 80
-			conn80, err80 := net.DialTimeout("tcp", net.JoinHostPort(activeNodeIP, "80"), 2*time.Second)
-			if err80 == nil {
-				_ = conn80.Close()
-				probeSuccess = true
-			}
-		}
-	}
-
-	// 3. Fallback verification via ChmlFrp upstream API GetNodeInfo
-	if !probeSuccess {
-		chClient, cErr := s.getChmlFrpClient()
-		if cErr == nil && chClient != nil {
-			if info, iErr := chClient.GetNodeInfo(activeNodeName); iErr == nil && info != nil && info.Data.State == "online" {
-				probeSuccess = true
-			}
-		}
+		probeSuccess = frpControlPortReachable(activeNodeIP)
 	}
 
 	if probeSuccess {
@@ -375,6 +357,11 @@ func (s *FailoverSupervisor) ExecuteFailover(failedNode, failedIP string, contin
 		wg.Add(1)
 		go func(node domain.Node, ip string) {
 			defer wg.Done()
+			// A node that answers on port 80 but has no FRPS on 7000 can never
+			// carry our tunnels, so never let it become a failover candidate.
+			if !frpControlPortReachable(ip) {
+				return
+			}
 			res := chmlfrp.MeasureNodeSpeed(ip, 80)
 			if res.Reachable && res.LatencyMS > 0 {
 				mu.Lock()
@@ -494,6 +481,10 @@ func (s *FailoverSupervisor) OptimizeWeeklyBestNode(reason string, force bool) (
 		wg.Add(1)
 		go func(node domain.Node, ip string) {
 			defer wg.Done()
+			// Never score a node that cannot accept FRPS control connections.
+			if !frpControlPortReachable(ip) {
+				return
+			}
 			res := chmlfrp.MeasureNodeSpeed(ip, 80)
 			if res.Reachable && res.LatencyMS > 0 {
 				// Score favors higher download throughput while penalizing high latency
@@ -578,11 +569,19 @@ func (s *FailoverSupervisor) OptimizeWeeklyBestNode(reason string, force bool) (
 		return nil, mErr
 	}
 
-	// Give FRPC & DNS 2 seconds to establish connection
-	time.Sleep(2 * time.Second)
-
-	// Step 4: Verify public domains. If broken, trigger automatic self-healing rollback!
-	probeResults, vErr := s.VerifyPublicDomains()
+	// Wait for FRPC to connect, register its proxies and for DNS to settle.
+	// A fixed 2s sleep is far too short: it made the previous switch look broken
+	// and triggered a pointless rollback while the migration was still settling.
+	var probeResults map[string]bool
+	var vErr error
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		probeResults, vErr = s.VerifyPublicDomains()
+		if vErr == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(3 * time.Second)
+	}
 	if vErr != nil {
 		slog.Error("failover.weekly_optimize_failed_broken_initiating_rollback", "error", vErr)
 		// Automatic Self-Healing Rollback
@@ -745,6 +744,21 @@ func (s *FailoverSupervisor) VerifyPublicDomains() (map[string]bool, error) {
 		return results, fmt.Errorf("public domains unreachable: %s", strings.Join(unreachable, ", "))
 	}
 	return results, nil
+}
+
+// frpControlPortReachable reports whether a ChmlFrp node accepts FRPS control
+// connections on port 7000. This is the only reliable signal that the node can
+// actually carry tunnels: many nodes answer on 80/443 while their FRPS is down.
+func frpControlPortReachable(ip string) bool {
+	if ip == "" {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "7000"), 3*time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func (s *FailoverSupervisor) recordAudit(action, resourceID, outcome, details string) {

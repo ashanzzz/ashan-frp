@@ -99,8 +99,11 @@ func (r *ConfigRenderer) Render(tunnels []domain.Tunnel) (*FRPCConfig, error) {
 			LocalIP:    t.LocalIP,
 			LocalPort:  t.LocalPort,
 			RemotePort: t.RemotePort,
-			Encryption: true,
-			Compression: true,
+			// Must stay in sync with the flags sent by UpdateTunnel/CreateTunnel
+			// (chmlfrp rejects a proxy whose client config does not match the
+			// upstream tunnel record: "配置文件与记录不匹配").
+			Encryption:  false,
+			Compression: false,
 		}
 		if proxy.Type == "http" || proxy.Type == "https" {
 			proxy.Subdomain = t.Subdomain
