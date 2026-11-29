@@ -88,6 +88,12 @@ func redactAttr(_ []string, attr slog.Attr) slog.Attr {
 
 func TokenMask(secret string) string {
 	secret = strings.TrimSpace(secret)
+	// Structured payloads (JSON token sets, stored account secrets) have no
+	// meaningful tail: the last four bytes are punctuation, and for the account
+	// row they belong to the password itself. Mask them entirely.
+	if strings.HasPrefix(secret, "{") || strings.HasPrefix(secret, "[") {
+		return "****"
+	}
 	if len(secret) <= 4 {
 		return "****"
 	}

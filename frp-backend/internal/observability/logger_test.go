@@ -55,3 +55,14 @@ func TestCredentialIdentityIsStableWithoutRevealingSecret(t *testing.T) {
 	require.Equal(t, "****oken", TokenMask("same-token"))
 	_ = slog.LevelInfo
 }
+
+// A JSON token set ends with punctuation, and the account secret ends with the
+// tail of the password. Neither belongs in a mask hint.
+func TestTokenMask_hidesStructuredPayloads(t *testing.T) {
+	if got := TokenMask(`{"access_token":"abc","password":"s3cr3t"}`); got != "****" {
+		t.Errorf("JSON payload should be fully masked, got %q", got)
+	}
+	if got := TokenMask("plain-token-ABCD"); got != "****ABCD" {
+		t.Errorf("plain token keeps its tail, got %q", got)
+	}
+}
