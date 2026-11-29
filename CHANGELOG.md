@@ -64,3 +64,4 @@ All notable changes to the Ashan FRP project will be documented in this file.
 - **Node IP Resolution Accuracy**: Improved node real IP retrieval to robustly resolve `{name}.ip.chmlfrp.cn` via DNS, addressing V2 API's omission of direct IP strings.
 - Fixed ChmlFrp node IPs failing to load when node domains are not directly returned as IP strings.
 - Fixed trailing whitespace and Vite hot-reload styling artifacts causing `verify.ps1` CI checks to fail.
+# force rebuild
