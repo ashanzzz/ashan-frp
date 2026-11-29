@@ -24,3 +24,4 @@ ENV DATA_DIR=/app/data
 ENV DATABASE_DSN=file:/app/data/state.db
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD wget -qO- http://127.0.0.1:8080/api/v1/health >/dev/null 2>&1 || exit 1
 ENTRYPOINT ["./ashan-frp"]
+# force rebuild Mon Nov 30 01:09:56 CST 2026
