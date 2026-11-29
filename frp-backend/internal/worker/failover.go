@@ -939,6 +939,40 @@ func (s *FailoverSupervisor) verifyDomainsOnNode(nodeIP string) error {
 	return nil
 }
 
+// verifyManagedDNSRecords asserts at the source of truth (Cloudflare API) that
+// every managed A record already points at targetIP. Public probes can lag by
+// minutes when a recursive resolver cached the previous answer, so the record
+// content — not the resolver's opinion — decides whether DNS was really moved.
+func (s *FailoverSupervisor) verifyManagedDNSRecords(targetIP string) error {
+	cf := s.getCloudflareClient()
+	if cf == nil {
+		return fmt.Errorf("cloudflare client unavailable")
+	}
+	recs, err := cf.ListRecords()
+	if err != nil {
+		return fmt.Errorf("cloudflare list records: %w", err)
+	}
+	var bad []string
+	for _, d := range corePublicDomains {
+		found := false
+		for _, r := range recs {
+			if strings.EqualFold(r.Name, d) && strings.EqualFold(r.Type, "A") {
+				found = true
+				if r.Content != targetIP {
+					bad = append(bad, fmt.Sprintf("%s=%s", d, r.Content))
+				}
+			}
+		}
+		if !found {
+			bad = append(bad, d+" missing")
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("managed A records not on %s: %s", targetIP, strings.Join(bad, ", "))
+	}
+	return nil
+}
+
 // waitForVerifiedDomains is the single verdict after a migration. Phase 1 waits
 // for the new edge to actually register and serve all five domains (no DNS
 // dependency). Phase 2 then waits for public DNS to converge on the new A
@@ -965,10 +999,24 @@ func (s *FailoverSupervisor) waitForVerifiedDomains(nodeIP string, timeout time.
 	for {
 		results, err = s.VerifyPublicDomains()
 		if err == nil || time.Now().After(deadline) {
-			return results, err
+			break
 		}
 		time.Sleep(3 * time.Second)
 	}
+	if err == nil {
+		return results, nil
+	}
+	// The edge serves every domain; the only open question is whether DNS was
+	// actually moved. A stale local resolver cache is not a broken switch — but
+	// an un-moved record is. Ask Cloudflare directly.
+	if dnsErr := s.verifyManagedDNSRecords(nodeIP); dnsErr != nil {
+		return results, err
+	}
+	slog.Warn("failover.public_dns_pending_local_cache",
+		"node_ip", nodeIP,
+		"detail", "managed A records already point at the new edge; public probe still served a cached answer",
+		"probe_error", err.Error())
+	return results, nil
 }
 
 // waitForPublicDomains polls the five production endpoints until they all
