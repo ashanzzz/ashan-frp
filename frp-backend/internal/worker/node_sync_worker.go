@@ -303,13 +303,15 @@ func (w *NodeSyncWorker) SyncChmlFrpNodes() {
 	w.EnsureEmergencyBestNodeSelection()
 }
 
-// EnsureEmergencyBestNodeSelection runs when no preferred node is online/valid.
+// EnsureEmergencyBestNodeSelection runs only when the preferred pool is truly
+// empty (no addressable preferred node at all). Re-electing every sync cycle
+// because the tracked node's health is merely "unknown" flipped the preferred
+// flag between random nodes (including 600ms overseas ones) every few minutes.
 func (w *NodeSyncWorker) EnsureEmergencyBestNodeSelection() {
-	preferred, err := w.repo.ListPreferredNodes()
-	if err == nil && len(preferred) > 0 {
+	if preferred, err := w.repo.ListPreferredNodes(); err == nil {
 		for _, n := range preferred {
-			if n.HealthStatus == domain.HealthOnline {
-				return // Preferred pool has valid online nodes, no emergency needed!
+			if n.RealIP != "" || n.EndpointURL != "" {
+				return // Pool already has an addressable node; failover owns the rest.
 			}
 		}
 	}

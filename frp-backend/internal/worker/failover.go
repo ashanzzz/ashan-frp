@@ -465,10 +465,10 @@ func (s *FailoverSupervisor) ExecuteFailover(failedNode, failedIP string, contin
 			continue
 		}
 
-		// Only commit when the public endpoints really answer. frpc needs a few
-		// seconds to log in and register every proxy, so poll instead of
-		// sleeping once and declaring the node broken prematurely.
-		if _, vErr := s.waitForPublicDomains(45 * time.Second); vErr != nil {
+		// Only commit when the public endpoints really answer. Phase 1 proves
+		// the new edge serves all five domains directly (no DNS dependency),
+		// phase 2 waits for public DNS to converge on the 60s-TTL records.
+		if _, vErr := s.waitForVerifiedDomains(cand.node.RealIP, 180*time.Second); vErr != nil {
 			failures = append(failures, fmt.Sprintf("%s(公网验证失败: %v)", cand.node.DisplayName, vErr))
 			slog.Warn("failover.candidate_rejected", "node", cand.node.DisplayName, "error", vErr)
 			s.quarantineNode(cand.node.DisplayName, 30*time.Minute)
@@ -672,7 +672,7 @@ func (s *FailoverSupervisor) OptimizeWeeklyBestNode(reason string, force bool) (
 	// Wait for FRPC to connect, register its proxies and for DNS to settle.
 	// A fixed 2s sleep is far too short: it made the previous switch look broken
 	// and triggered a pointless rollback while the migration was still settling.
-	probeResults, vErr := s.waitForPublicDomains(45 * time.Second)
+	probeResults, vErr := s.waitForVerifiedDomains(bestNode.RealIP, 180*time.Second)
 	if vErr != nil {
 		slog.Error("failover.weekly_optimize_failed_broken_initiating_rollback", "error", vErr)
 		// Automatic Self-Healing Rollback
@@ -753,41 +753,84 @@ func (s *FailoverSupervisor) MigrateToNode(targetNode domain.Node, fromNodeName,
 		return nil, 0, err
 	}
 
-	// Update Cloudflare DNS A records
+	// Update Cloudflare DNS A records. This step is MANDATORY: once the tunnels
+	// have moved upstream, a node whose A records still point at the old edge
+	// blackholes every domain (the old edge answers "tls: unrecognized name").
+	// A silent skip here is what made every weekly switch look broken.
 	cfClient := s.getCloudflareClient()
+	if cfClient == nil {
+		return nil, 0, fmt.Errorf("failover: cloudflare client unavailable, refusing to switch to %s", targetNode.DisplayName)
+	}
+	if targetNode.RealIP == "" {
+		return nil, 0, fmt.Errorf("failover: target node %s has no real IP, refusing to switch", targetNode.DisplayName)
+	}
+	dnsExpected := 0
+	for _, t := range migratedTunnels {
+		if t.FullDomain != "" {
+			dnsExpected++
+		}
+	}
 	dnsUpdatedCount := 0
-	if cfClient != nil && targetNode.RealIP != "" {
-		cfRecords, cfErr := cfClient.ListRecords()
-		if cfErr == nil {
-			for _, t := range migratedTunnels {
-				if t.FullDomain == "" {
-					continue
+	cfRecords, cfErr := cfClient.ListRecords()
+	if cfErr != nil {
+		return nil, 0, fmt.Errorf("failover: cloudflare list records: %w", cfErr)
+	}
+	for _, t := range migratedTunnels {
+		if t.FullDomain == "" {
+			continue
+		}
+		matched := false
+		for _, rec := range cfRecords {
+			if strings.EqualFold(rec.Name, t.FullDomain) && strings.EqualFold(rec.Type, "A") {
+				matched = true
+				proxied := t.CFProxied
+				comment := rec.Comment
+				if !strings.HasPrefix(strings.ToLower(comment), "ashan-frp managed:") {
+					comment = "ashan-frp managed: " + t.ID
 				}
-				for _, rec := range cfRecords {
-					if strings.EqualFold(rec.Name, t.FullDomain) && rec.Type == "A" {
-						proxied := t.CFProxied
-						comment := rec.Comment
-						if !strings.HasPrefix(strings.ToLower(comment), "ashan-frp managed:") {
-							comment = "ashan-frp managed: " + t.ID
-						}
-						_, uErr := cfClient.UpdateDNSRecord(rec.ID, domain.DNSRecordInput{
-							Type:    "A",
-							Name:    t.FullDomain,
-							Content: targetNode.RealIP,
-							Proxied: &proxied,
-							TTL:     1,
-						}, comment)
-						if uErr == nil {
-							dnsUpdatedCount++
-							slog.Info("failover.dns_record_updated", "domain", t.FullDomain, "new_ip", targetNode.RealIP)
-						} else {
-							slog.Error("failover.dns_record_update_failed", "domain", t.FullDomain, "error", uErr)
-						}
-						break
-					}
+				_, uErr := cfClient.UpdateDNSRecord(rec.ID, domain.DNSRecordInput{
+					Type:    "A",
+					Name:    t.FullDomain,
+					Content: targetNode.RealIP,
+					Proxied: &proxied,
+					// 60s: the default "automatic" TTL is 300s, which keeps
+					// resolvers (and every verification probe) pinned to the
+					// old edge for minutes after a legitimate switch.
+					TTL: 60,
+				}, comment)
+				if uErr == nil {
+					dnsUpdatedCount++
+					slog.Info("failover.dns_record_updated", "domain", t.FullDomain, "new_ip", targetNode.RealIP)
+				} else {
+					slog.Error("failover.dns_record_update_failed", "domain", t.FullDomain, "error", uErr)
 				}
+				break
 			}
 		}
+		if !matched {
+			slog.Error("failover.dns_record_missing", "domain", t.FullDomain)
+		}
+	}
+	if dnsUpdatedCount < dnsExpected {
+		// Compensating action: the upstream tunnels already moved, so leaving
+		// them there while DNS stays on the old edge guarantees an outage.
+		// Move them back before failing, keeping the chain self-consistent.
+		if fromNodeName != "" && fromNodeIP != "" {
+			for _, t := range migratedTunnels {
+				if t.ChmlfrpTunnelID == "" {
+					continue
+				}
+				if rbErr := chClient.UpdateTunnel(t.ChmlfrpTunnelID, t.ChmlfrpTunnelName, fromNodeName, t.LocalIP, t.Protocol, t.LocalPort, t.FullDomain, t.RemotePort); rbErr != nil {
+					slog.Error("failover.upstream_compensate_failed", "tunnel", t.Name, "error", rbErr)
+					continue
+				}
+				t.ChmlfrpNode = fromNodeName
+				t.NodeRealIP = fromNodeIP
+				_ = s.repo.UpdateTunnel(&t)
+			}
+		}
+		return nil, dnsUpdatedCount, fmt.Errorf("failover: cloudflare DNS update incomplete (%d/%d records) on %s, tunnels restored to %s",
+			dnsUpdatedCount, dnsExpected, targetNode.DisplayName, fromNodeName)
 	}
 
 	// Reload / restart FRPC
@@ -805,16 +848,17 @@ func (s *FailoverSupervisor) MigrateToNode(targetNode domain.Node, fromNodeName,
 	return migratedTunnels, dnsUpdatedCount, nil
 }
 
+// corePublicDomains are the five managed production FQDNs.
+var corePublicDomains = []string{
+	"drive.335356119.xyz",
+	"erpnext.335356119.xyz",
+	"unraid.335356119.xyz",
+	"aiapi.335356119.xyz",
+	"pw.335356119.xyz",
+}
+
 // VerifyPublicDomains performs active end-to-end HTTPS probing on all 5 production endpoints.
 func (s *FailoverSupervisor) VerifyPublicDomains() (map[string]bool, error) {
-	domains := []string{
-		"https://drive.335356119.xyz",
-		"https://erpnext.335356119.xyz",
-		"https://unraid.335356119.xyz",
-		"https://aiapi.335356119.xyz",
-		"https://pw.335356119.xyz",
-	}
-
 	client := &http.Client{
 		Timeout: 6 * time.Second,
 		Transport: &http.Transport{
@@ -825,7 +869,8 @@ func (s *FailoverSupervisor) VerifyPublicDomains() (map[string]bool, error) {
 	results := make(map[string]bool)
 	var unreachable []string
 
-	for _, u := range domains {
+	for _, d := range corePublicDomains {
+		u := "https://" + d
 		req, _ := http.NewRequest("GET", u, nil)
 		req.Header.Set("User-Agent", "ashan-frp-watchdog")
 		resp, err := client.Do(req)
@@ -851,6 +896,98 @@ func (s *FailoverSupervisor) VerifyPublicDomains() (map[string]bool, error) {
 	return results, nil
 }
 
+// verifyDomainsOnNode probes the five FQDNs directly against a specific edge IP
+// (SNI + Host preserved). This proves the edge really carries our tunnels
+// without depending on DNS, so a legitimate switch is never rolled back just
+// because a resolver still caches the previous A record.
+func (s *FailoverSupervisor) verifyDomainsOnNode(nodeIP string) error {
+	if nodeIP == "" {
+		return fmt.Errorf("edge verification: empty node IP")
+	}
+	client := &http.Client{
+		Timeout: 6 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				d := &net.Dialer{Timeout: 5 * time.Second}
+				return d.DialContext(ctx, network, net.JoinHostPort(nodeIP, "443"))
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	var failed []string
+	for _, d := range corePublicDomains {
+		req, _ := http.NewRequest("GET", "https://"+d+"/", nil)
+		req.Host = d
+		req.Header.Set("User-Agent", "ashan-frp-edge-probe")
+		resp, err := client.Do(req)
+		if err != nil {
+			failed = append(failed, fmt.Sprintf("%s (%v)", d, err))
+			continue
+		}
+		code := resp.StatusCode
+		resp.Body.Close()
+		if code < 200 || code >= 400 {
+			failed = append(failed, fmt.Sprintf("%s (HTTP %d)", d, code))
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("edge %s does not serve: %s", nodeIP, strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+// waitForVerifiedDomains is the single verdict after a migration. Phase 1 waits
+// for the new edge to actually register and serve all five domains (no DNS
+// dependency). Phase 2 then waits for public DNS to converge on the new A
+// records — managed records now use a 60s TTL, so this normally takes under a
+// minute, while the overall budget tolerates slow recursive resolvers.
+func (s *FailoverSupervisor) waitForVerifiedDomains(nodeIP string, timeout time.Duration) (map[string]bool, error) {
+	edgeDeadline := time.Now().Add(45 * time.Second)
+	var edgeErr error
+	for {
+		edgeErr = s.verifyDomainsOnNode(nodeIP)
+		if edgeErr == nil {
+			break
+		}
+		if time.Now().After(edgeDeadline) {
+			return nil, fmt.Errorf("edge verification failed: %w", edgeErr)
+		}
+		time.Sleep(3 * time.Second)
+	}
+	slog.Info("failover.edge_verified", "node_ip", nodeIP, "domains", len(corePublicDomains))
+
+	deadline := time.Now().Add(timeout)
+	var results map[string]bool
+	var err error
+	for {
+		results, err = s.VerifyPublicDomains()
+		if err == nil || time.Now().After(deadline) {
+			return results, err
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// waitForPublicDomains polls the five production endpoints until they all
+// answer or the timeout expires (DNS-based only; see waitForVerifiedDomains for
+// the post-migration verdict).
+func (s *FailoverSupervisor) waitForPublicDomains(timeout time.Duration) (map[string]bool, error) {
+	deadline := time.Now().Add(timeout)
+	var results map[string]bool
+	var err error
+	for {
+		results, err = s.VerifyPublicDomains()
+		if err == nil || time.Now().After(deadline) {
+			return results, err
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+
 // frpcFailureStreak reports whether the local frpc keeps dying right after
 // start. Three short-lived runs spanning at least two minutes mean the
 // configured server cannot carry our tunnels, no matter what the node probes
@@ -864,22 +1001,6 @@ func (s *FailoverSupervisor) frpcFailureStreak() bool {
 		return false
 	}
 	return time.Since(since) >= 2*time.Minute
-}
-
-// waitForPublicDomains polls the five production endpoints until they all
-// answer or the timeout expires. frpc needs a few seconds to log in and
-// register every proxy, so a single immediate probe is not a valid verdict.
-func (s *FailoverSupervisor) waitForPublicDomains(timeout time.Duration) (map[string]bool, error) {
-	deadline := time.Now().Add(timeout)
-	var results map[string]bool
-	var err error
-	for {
-		results, err = s.VerifyPublicDomains()
-		if err == nil || time.Now().After(deadline) {
-			return results, err
-		}
-		time.Sleep(3 * time.Second)
-	}
 }
 
 // frpControlPortReachable reports whether a ChmlFrp node accepts FRPS control

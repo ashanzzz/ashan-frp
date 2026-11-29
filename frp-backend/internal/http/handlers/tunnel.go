@@ -403,6 +403,12 @@ func (h *TunnelHandler) SyncChmlFrp(c *gin.Context) {
 		if existing != nil {
 			existing.ChmlfrpNode = rt.Node
 			existing.ChmlfrpTunnelName = tName
+			// Persist the upstream tunnel id. Without it, a failover sends an
+			// empty/invalid tunnelid to POST /update_tunnel and every migration
+			// dies with "无效的 tunnelid".
+			if rID := rt.GetID(); rID != "" {
+				existing.ChmlfrpTunnelID = rID
+			}
 			existing.LocalIP = localIP
 			if localPort > 0 {
 				existing.LocalPort = localPort
@@ -430,6 +436,7 @@ func (h *TunnelHandler) SyncChmlFrp(c *gin.Context) {
 				RemotePort:        remotePort,
 				ChmlfrpNode:       rt.Node,
 				ChmlfrpTunnelName: tName,
+				ChmlfrpTunnelID:   rt.GetID(),
 				ActualState:       "running",
 				StateReason:       "Synced from ChmlFrp API",
 				CreatedBy:         c.GetString("account_id"),
