@@ -208,7 +208,7 @@ func (r *Runner) refreshNodes(job *domain.Job) (string, error) {
 	}
 
 	publishJobEvent(job, "node.syncing", "info", "Fetching nodes from ChmlFrp...", nil)
-	cc := chmlfrp.NewClient(ch.Identifier, secStr)
+	cc := chmlfrp.NewClient(secStr)
 	nodes, err := cc.GetNodes()
 	if err != nil {
 		return "", fmt.Errorf("chmlfrp get nodes: %w", err)
@@ -286,7 +286,7 @@ func (r *Runner) provisionTunnel(job *domain.Job) (string, error) {
 			return "", fmt.Errorf("decrypt chmlfrp credential: %w", err)
 		}
 		secStr := string(sec)
-		cc := chmlfrp.NewClient(ch.Identifier, secStr)
+		cc := chmlfrp.NewClient(secStr)
 		ns, err := cc.GetNodes()
 		if err != nil {
 			return "", err
@@ -393,7 +393,7 @@ func (r *Runner) deprovisionTunnel(job *domain.Job) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("decrypt chmlfrp credential: %w", err)
 		}
-		if err := chmlfrp.NewClient(ch.Identifier, string(s)).DeleteTunnel(t.ChmlfrpTunnelID); err != nil {
+		if err := chmlfrp.NewClient(string(s)).DeleteTunnel(t.ChmlfrpTunnelID); err != nil {
 			return "", err
 		}
 	}
@@ -442,7 +442,7 @@ func (r *Runner) reconcile(job *domain.Job) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("decrypt chmlfrp credential: %w", err)
 		}
-		cc := chmlfrp.NewClient(ch.Identifier, string(s))
+		cc := chmlfrp.NewClient(string(s))
 		rt, err := cc.GetTunnels()
 		if err != nil {
 			return "", err

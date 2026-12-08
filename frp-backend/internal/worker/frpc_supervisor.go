@@ -145,7 +145,7 @@ func (s *FrpcSupervisor) prepareRenderer(tunnels []domain.Tunnel) {
 					user = tokenData.UserToken
 				}
 				if user == "" && tokenData.AccessToken != "" {
-					client := chmlfrp.NewClient("token", tokenData.AccessToken)
+					client := chmlfrp.NewClient(tokenData.AccessToken)
 					if uToken, err := client.GetUserInfo(); err == nil && uToken != "" {
 						user = uToken
 						tokenData.UserToken = uToken

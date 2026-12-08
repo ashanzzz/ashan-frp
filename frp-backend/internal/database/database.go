@@ -1,6 +1,7 @@
 package database
 
 import (
+	"fmt"
 	"os"
 	"strings"
 
@@ -59,7 +60,59 @@ func Open(cfg config.Config) (*gorm.DB, error) {
 		return nil, err
 	}
 
+	// Normalise legacy tunnel names to the charset ChmlFrp now accepts.
+	// Two defects are repaired: a stored "[ashan-frp]" prefix (upstream never used
+	// one, and POST /update_tunnel rejects it during failover) and characters
+	// outside [A-Za-z0-9_] (which make POST /create_tunnel fail with 400).
+	if err := normalizeTunnelNames(db); err != nil {
+		return nil, err
+	}
+
 	return db, nil
+}
+
+// normalizeTunnelNames rewrites stored tunnel names that upstream would reject.
+// It strips at most one leading "[ashan-frp]" marker (never a mid-string
+// occurrence), filters the remainder through the shared sanitizer, and resolves
+// collisions so two rows can never claim the same upstream name.
+func normalizeTunnelNames(db *gorm.DB) error {
+	var tunnels []domain.Tunnel
+	if err := db.Select("id", "chmlfrp_tunnel_name").Find(&tunnels).Error; err != nil {
+		return err
+	}
+
+	taken := make(map[string]string, len(tunnels))
+	for _, t := range tunnels {
+		if t.ChmlfrpTunnelName != "" {
+			taken[t.ChmlfrpTunnelName] = t.ID
+		}
+	}
+
+	for _, t := range tunnels {
+		raw := t.ChmlfrpTunnelName
+		if raw == "" {
+			continue
+		}
+		cleaned := domain.SanitizeTunnelName(strings.TrimPrefix(raw, "[ashan-frp]"))
+		if cleaned == raw {
+			continue
+		}
+		base := cleaned
+		for i := 2; ; i++ {
+			owner, exists := taken[cleaned]
+			if !exists || owner == t.ID {
+				break
+			}
+			cleaned = fmt.Sprintf("%s_%d", base, i)
+		}
+		if err := db.Model(&domain.Tunnel{}).Where("id = ?", t.ID).
+			Update("chmlfrp_tunnel_name", cleaned).Error; err != nil {
+			return err
+		}
+		delete(taken, raw)
+		taken[cleaned] = t.ID
+	}
+	return nil
 }
 
 func BootstrapAdmin(db *gorm.DB, cfg config.Config) (*domain.Account, error) {

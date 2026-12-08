@@ -52,7 +52,7 @@ func (h *FrpcHandler) prepareRenderer(tunnels []domain.Tunnel) error {
 				}
 				// If user token is empty but access token exists, fetch from userinfo
 				if user == "" && tokenData.AccessToken != "" {
-					client := chmlfrp.NewClient("token", tokenData.AccessToken)
+					client := chmlfrp.NewClient(tokenData.AccessToken)
 					if uToken, err := client.GetUserInfo(); err == nil && uToken != "" {
 						user = uToken
 						tokenData.UserToken = uToken

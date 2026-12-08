@@ -274,20 +274,9 @@ func (h *SettingsHandler) auditSettingsUpdate(c *gin.Context) {
 }
 
 func (h *SettingsHandler) verifyIntegrations(c *gin.Context, integrations domain.IntegrationSettings) {
-	if integrations.ChmlFrp.Username != "" && integrations.ChmlFrp.Password != "" {
-		cred, err := h.repo.FindCredentialByProvider("chmlfrp")
-		if err == nil && cred != nil {
-			now := time.Now()
-			if err := chmlfrp.NewClient(integrations.ChmlFrp.Username, integrations.ChmlFrp.Password).Login(); err != nil {
-				cred.LastError = err.Error()
-			} else {
-				cred.LastVerifiedAt = &now
-				cred.LastError = ""
-			}
-			cred.UpdatedAt = now
-			_ = h.repo.UpsertCredential(cred)
-		}
-	}
+	// ChmlFrp retired the password-login endpoint, so a username/password pair can no
+	// longer be "verified". Credentials are vouched for by the OAuth device flow plus
+	// EnsureValidToken/auto-login; do not claim a verification we did not perform.
 	if integrations.OnePanel.BaseURL != "" && integrations.OnePanel.APIToken != "" {
 		cred, err := h.repo.FindCredentialByProvider("onepanel")
 		if err == nil && cred != nil {

@@ -83,7 +83,7 @@ func AutoLoginChmlFrp(repo *repository.Repository, key []byte) (*chmlfrp.OAuthTo
 		}
 	}
 	if data.UserToken == "" {
-		if uToken, uErr := chmlfrp.NewClient("token", data.AccessToken).GetUserInfo(); uErr == nil {
+		if uToken, uErr := chmlfrp.NewClient(data.AccessToken).GetUserInfo(); uErr == nil {
 			data.UserToken = uToken
 		}
 	}

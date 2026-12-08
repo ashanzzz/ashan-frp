@@ -16,9 +16,8 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func newTestClient(rt http.RoundTripper) *Client {
-	client := NewClient("user", "pass")
+	client := NewClient("token")
 	client.token = "token"
-	client.userID = 42
 	client.http = &http.Client{Transport: rt}
 	return client
 }
@@ -37,17 +36,6 @@ func TestClient_GetNodes_returnsErrorOnTransportFailure(t *testing.T) {
 	require.Contains(t, err.Error(), "boom")
 }
 
-func TestClient_Login_returnsErrorWhenCodeIsNotSuccess(t *testing.T) {
-	client := NewClient("user", "pass")
-	client.http = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		require.Equal(t, "/api/login.php", req.URL.Path)
-		return response(http.StatusOK, `{"code":500,"token":"abc","userid":7,"error":"bad"}`), nil
-	})}
-
-	err := client.Login()
-	require.Error(t, err)
-}
-
 func TestClient_GetTunnels_returnsErrorOnInvalidJSON(t *testing.T) {
 	client := newTestClient(roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return response(http.StatusOK, "not-json"), nil
@@ -57,15 +45,53 @@ func TestClient_GetTunnels_returnsErrorOnInvalidJSON(t *testing.T) {
 	require.Error(t, err)
 }
 
+// A non-JSON body (nginx HTML, empty body) proves nothing about success. The old
+// code fell through to a tunnel lookup, failed to find the name, and returned the
+// name as if creation had worked — which is how a dead V1 endpoint stayed hidden.
+func TestClient_CreateTunnel_rejectsNonJSONResponse(t *testing.T) {
+	client := newTestClient(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, "/create_tunnel", req.URL.Path)
+		return response(http.StatusOK, "<html><center><h1>404 Not Found</h1></center></html>"), nil
+	}))
+
+	_, err := client.CreateTunnel(domain.ChmlFrpCreateTunnelReq{
+		TunnelName: "demo",
+		PortType:   "https",
+		Node:       "1",
+		LocalIP:    "127.0.0.1",
+		LocalPort:  8080,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unparseable")
+}
+
+// ChmlFrp answers HTTP 200 even for rejected requests, so the JSON code is the verdict.
+func TestClient_CreateTunnel_surfacesUpstreamRejection(t *testing.T) {
+	client := newTestClient(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		require.Equal(t, "/create_tunnel", req.URL.Path)
+		return response(http.StatusOK, `{"msg":"隧道名不符合规范，仅允许字母、数字和下划线","code":400,"state":"error"}`), nil
+	}))
+
+	_, err := client.CreateTunnel(domain.ChmlFrpCreateTunnelReq{
+		TunnelName: "bad name",
+		PortType:   "https",
+		Node:       "1",
+		LocalIP:    "127.0.0.1",
+		LocalPort:  8080,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "隧道名不符合规范")
+}
+
 func TestClient_CreateTunnel_returnsErrorWhenTunnelLookupFails(t *testing.T) {
 	client := newTestClient(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
-		case "/api/tunnel.php":
-			return response(http.StatusOK, "created"), nil
-		case "/api/usertunnel.php":
+		case "/create_tunnel":
+			return response(http.StatusOK, `{"code":200,"msg":"隧道创建成功","data":{"id":383019}}`), nil
+		case "/tunnel":
 			return nil, errors.New("lookup failed")
 		default:
-			return nil, errors.New("unexpected request")
+			return nil, errors.New("unexpected request " + req.URL.Path)
 		}
 	}))
 
@@ -78,6 +104,7 @@ func TestClient_CreateTunnel_returnsErrorWhenTunnelLookupFails(t *testing.T) {
 		RemotePort: 9000,
 	})
 	require.Error(t, err)
+	require.Contains(t, err.Error(), "lookup")
 }
 
 func TestClient_DeleteTunnel_returnsErrorOnHTTPStatus(t *testing.T) {
@@ -153,4 +180,34 @@ func TestClient_UpdateTunnel_omitsRemotePortForWebTunnels(t *testing.T) {
 	require.NoError(t, client.UpdateTunnel("330574", "ssh", "南京多线", "192.168.8.11", "tcp", 22, "", 22022))
 	require.Len(t, bodies, 1)
 	require.Contains(t, bodies[0], `"remoteport":22022`)
+}
+
+// A 200 with an HTML body is not a deletion. bodySignalsFailure() only inspects
+// JSON, so without a status + schema check an nginx error page reads as success.
+func TestClient_DeleteTunnel_rejectsNonJSONResponse(t *testing.T) {
+	client := newTestClient(roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, "<html><h1>404 Not Found</h1></html>"), nil
+	}))
+
+	err := client.DeleteTunnel("123")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unparseable")
+}
+
+func TestClient_DeleteTunnel_treatsMissingTunnelAsSuccess(t *testing.T) {
+	client := newTestClient(roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, `{"code":404,"msg":"隧道不存在"}`), nil
+	}))
+
+	require.NoError(t, client.DeleteTunnel("123"))
+}
+
+// "不属于" means the tunnel belongs to another account: reporting success would let
+// the control plane delete its local row while the upstream tunnel keeps running.
+func TestClient_DeleteTunnel_rejectsForeignTunnel(t *testing.T) {
+	client := newTestClient(roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return response(http.StatusOK, `{"code":403,"msg":"该隧道不属于你"}`), nil
+	}))
+
+	require.Error(t, client.DeleteTunnel("123"))
 }

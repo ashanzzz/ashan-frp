@@ -138,7 +138,7 @@ func (w *NodeSyncWorker) SyncChmlFrpNodes() {
 		return
 	}
 
-	client := chmlfrp.NewClient("token", token)
+	client := chmlfrp.NewClient(token)
 	nodes, err := client.GetNodes()
 	if err != nil && cred != nil && cred.EncryptedSecret != "" {
 		// If failed with 401/auth, try forced refresh once
@@ -162,7 +162,7 @@ func (w *NodeSyncWorker) SyncChmlFrpNodes() {
 							cred.UpdatedAt = now
 							cred.LastVerifiedAt = &now
 							_ = w.repo.UpsertCredential(cred)
-							client = chmlfrp.NewClient("token", newResp.AccessToken)
+							client = chmlfrp.NewClient(newResp.AccessToken)
 							nodes, err = client.GetNodes()
 						}
 					}
@@ -175,7 +175,7 @@ func (w *NodeSyncWorker) SyncChmlFrpNodes() {
 		// Re-authorize with the stored account password + TOTP and retry once.
 		if tokenData, aErr := service.AutoLoginChmlFrp(w.repo, w.key); aErr == nil {
 			slog.Info("node_sync_worker.auto_login_recovered")
-			client = chmlfrp.NewClient("token", tokenData.AccessToken)
+			client = chmlfrp.NewClient(tokenData.AccessToken)
 			nodes, err = client.GetNodes()
 		} else {
 			slog.Error("node_sync_worker.auto_login_failed", "error", aErr)

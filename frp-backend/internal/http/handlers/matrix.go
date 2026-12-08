@@ -177,7 +177,7 @@ func (h *MatrixHandler) BuildMatrix(syncUpstream bool) ([]MatrixItem, error) {
 						_ = h.repo.UpsertCredential(cred)
 					}
 				}
-				chClient := chmlfrp.NewClient("token", activeToken)
+				chClient := chmlfrp.NewClient(activeToken)
 				if rts, rtErr := chClient.GetTunnels(); rtErr == nil {
 					for _, rt := range rts {
 						chmlTunnelsMap[strings.ToLower(rt.GetName())] = rt

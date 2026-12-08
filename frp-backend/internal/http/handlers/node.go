@@ -195,7 +195,7 @@ func (h *NodeHandler) Sync(c *gin.Context) {
 	}
 
 	if token != "" {
-		client := chmlfrp.NewClient("token", token)
+		client := chmlfrp.NewClient(token)
 		if nodes, err := client.GetNodes(); err == nil && len(nodes) > 0 {
 			now := time.Now()
 			for _, raw := range nodes {

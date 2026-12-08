@@ -123,7 +123,7 @@ func (h *TunnelHandler) Create(c *gin.Context) {
 		DNSProxied:        input.DNSProxied,
 		DesiredState:      desiredState,
 		ChmlfrpNode:       input.ChmlfrpNode,
-		ChmlfrpTunnelName: "[ashan-frp]" + name,
+		ChmlfrpTunnelName: chmlfrp.SanitizeTunnelName(name),
 		CFProxied:         input.CFProxied,
 		ActualState:       "pending",
 		StateReason:       "Provisional - awaiting full provisioning",
@@ -334,7 +334,7 @@ func (h *TunnelHandler) SyncChmlFrp(c *gin.Context) {
 		return
 	}
 
-	client := chmlfrp.NewClient("token", token)
+	client := chmlfrp.NewClient(token)
 	remoteTunnels, err := client.GetTunnels()
 	if err != nil && cred != nil && cred.EncryptedSecret != "" {
 		// If failed with 401/auth, try forced refresh once
@@ -357,7 +357,7 @@ func (h *TunnelHandler) SyncChmlFrp(c *gin.Context) {
 							cred.UpdatedAt = now
 							cred.LastVerifiedAt = &now
 							_ = h.repo.UpsertCredential(cred)
-							client = chmlfrp.NewClient("token", newResp.AccessToken)
+							client = chmlfrp.NewClient(newResp.AccessToken)
 							remoteTunnels, err = client.GetTunnels()
 						}
 					}

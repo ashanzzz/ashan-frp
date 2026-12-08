@@ -78,6 +78,6 @@ func TestNewClient_WithOAuthJSON(t *testing.T) {
 		RefreshToken: "refresh_from_json",
 	}
 	encoded, _ := json.Marshal(data)
-	c := NewClient("oauth2_user", string(encoded))
+	c := NewClient(string(encoded))
 	require.Equal(t, "token_from_json", c.token)
 }

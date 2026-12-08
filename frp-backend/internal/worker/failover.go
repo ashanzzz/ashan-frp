@@ -1189,7 +1189,7 @@ func (s *FailoverSupervisor) getChmlFrpClient() (*chmlfrp.Client, error) {
 	if token == "" {
 		return nil, fmt.Errorf("no chmlfrp credential configured")
 	}
-	return chmlfrp.NewClient("token", token), nil
+	return chmlfrp.NewClient(token), nil
 }
 
 func (s *FailoverSupervisor) getCloudflareClient() *cloudflare.Client {
@@ -1226,7 +1226,7 @@ func (s *FailoverSupervisor) getChmlFrpUserAndAuthToken() (string, string) {
 					user = tokenData.UserToken
 				}
 				if user == "" && tokenData.AccessToken != "" {
-					client := chmlfrp.NewClient("token", tokenData.AccessToken)
+					client := chmlfrp.NewClient(tokenData.AccessToken)
 					if uToken, err := client.GetUserInfo(); err == nil && uToken != "" {
 						user = uToken
 					}
