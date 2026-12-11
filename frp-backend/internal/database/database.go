@@ -59,6 +59,9 @@ func Open(cfg config.Config) (*gorm.DB, error) {
 	); err != nil {
 		return nil, err
 	}
+	if err := createQueryIndexes(db); err != nil {
+		return nil, err
+	}
 
 	// Normalise legacy tunnel names to the charset ChmlFrp now accepts.
 	// Two defects are repaired: a stored "[ashan-frp]" prefix (upstream never used
@@ -71,7 +74,22 @@ func Open(cfg config.Config) (*gorm.DB, error) {
 	return db, nil
 }
 
-// normalizeTunnelNames rewrites stored tunnel names that upstream would reject.
+// createQueryIndexes adds indexes for repository query shapes not covered by primary keys.
+// CREATE INDEX IF NOT EXISTS keeps startup safe for existing databases and retries.
+func createQueryIndexes(db *gorm.DB) error {
+	for _, statement := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at ON jobs(status, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_target_type_created_at ON jobs(target_type, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_target_id_created_at ON jobs(target_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_logs_request_id ON audit_logs(request_id)`,
+	} {
+		if err := db.Exec(statement).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // It strips at most one leading "[ashan-frp]" marker (never a mid-string
 // occurrence), filters the remainder through the shared sanitizer, and resolves
 // collisions so two rows can never claim the same upstream name.

@@ -5,6 +5,7 @@ All notable changes to the Ashan FRP project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- **SQLite hot-query indexes**: Startup now idempotently creates indexes matching the repository's `jobs` status/target filters ordered by `created_at DESC`, plus `audit_logs.request_id` lookup. This addresses the observed `ListJobs` scan/sort plan without touching production data; coverage verifies index creation is safe to repeat.
 - **ChmlFrp client is OAuth-only**: `Client.username/password/userID`, `Login()` and `LoginV2()` are gone. `NewClient(secret string)` takes the decrypted credential blob, and `ensureLogin` fails loudly with "access token is empty; run the OAuth device authorization flow" instead of attempting a retired password login. The settings handler no longer reports a password credential as "verified" when no verification ran.
 
 ### Fixed
