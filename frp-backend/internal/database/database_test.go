@@ -2,10 +2,12 @@ package database
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"ashan-frp/internal/config"
 	"ashan-frp/internal/domain"
@@ -30,6 +32,7 @@ func TestOpenCreatesQueryIndexesIdempotently(t *testing.T) {
 	require.NoError(t, db.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs' AND name LIKE 'idx_jobs_%_created_at'").Scan(&count).Error)
 	assert.Equal(t, 3, count)
 }
+
 // TestListJobsQueryPlansUseFilterIndexes is the regression evidence for the
 // indexes created by createQueryIndexes. The statements mirror the SQL GORM
 // emits for Repository.ListJobs (verified: `SELECT * FROM `jobs` WHERE status =

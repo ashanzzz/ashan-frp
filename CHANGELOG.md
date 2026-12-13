@@ -5,7 +5,7 @@ All notable changes to the Ashan FRP project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
-- **ListJobs query-plan regression coverage**: SQLite `EXPLAIN QUERY PLAN` assertions now verify that each single-field status/target filter, with `created_at DESC LIMIT 100`, selects its matching index. Combined-filter plans are not asserted because the schema has only single-column-leading indexes and SQLite planner choices depend on data/statistics; this test does not explain all production latency.
+- **ListJobs query-plan regression coverage**: `internal/database` now asserts SQLite `EXPLAIN QUERY PLAN` output for the real `ListJobs` SQL shape (`SELECT * FROM jobs WHERE <predicate> ORDER BY created_at DESC LIMIT 100`). Each single-predicate filter selects its matching index (`idx_jobs_status_created_at`, `idx_jobs_target_type_created_at`, `idx_jobs_target_id_created_at`) without a temp B-tree. Documented limits, not claimed as solved: a combined status+target filter can use only one index (remaining predicates are residual filters), and the unfiltered dashboard query still scans and sorts. This test is evidence about the query plan, not an explanation of all production latency.
 - **ChmlFrp client is OAuth-only**: `Client.username/password/userID`, `Login()` and `LoginV2()` are gone. `NewClient(secret string)` takes the decrypted credential blob, and `ensureLogin` fails loudly with "access token is empty; run the OAuth device authorization flow" instead of attempting a retired password login. The settings handler no longer reports a password credential as "verified" when no verification ran.
 
 ### Fixed
