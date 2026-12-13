@@ -2,7 +2,6 @@ package database
 
 import (
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -21,19 +20,15 @@ func TestOpenCreatesQueryIndexesIdempotently(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	for _, table := range []string{"jobs", "audit_logs"} {
-		var names []string
-		require.NoError(t, db.Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", table).Scan(&names).Error)
-		joined := strings.Join(names, " ")
-		if table == "jobs" {
-			assert.Contains(t, joined, "idx_jobs_status_created_at")
-			assert.Contains(t, joined, "idx_jobs_target_type_created_at")
-			assert.Contains(t, joined, "idx_jobs_target_id_created_at")
-		} else {
-			assert.Contains(t, joined, "idx_audit_logs_request_id")
-		}
-	}
+	var names []string
+	require.NoError(t, db.Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs'").Scan(&names).Error)
+	assert.Contains(t, names, "idx_jobs_status_created_at")
+	assert.Contains(t, names, "idx_jobs_target_type_created_at")
+	assert.Contains(t, names, "idx_jobs_target_id_created_at")
 	require.NoError(t, createQueryIndexes(db))
+	var count int
+	require.NoError(t, db.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'jobs' AND name LIKE 'idx_jobs_%_created_at'").Scan(&count).Error)
+	assert.Equal(t, 3, count)
 }
 func TestOpenAndBootstrapAdminDoesNotOverwriteExistingAccount(t *testing.T) {
 	dataDir := t.TempDir()

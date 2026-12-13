@@ -81,7 +81,6 @@ func createQueryIndexes(db *gorm.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at ON jobs(status, created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_jobs_target_type_created_at ON jobs(target_type, created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_jobs_target_id_created_at ON jobs(target_id, created_at DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_audit_logs_request_id ON audit_logs(request_id)`,
 	} {
 		if err := db.Exec(statement).Error; err != nil {
 			return err
@@ -90,6 +89,7 @@ func createQueryIndexes(db *gorm.DB) error {
 	return nil
 }
 
+// normalizeTunnelNames rewrites stored tunnel names that upstream would reject.
 // It strips at most one leading "[ashan-frp]" marker (never a mid-string
 // occurrence), filters the remainder through the shared sanitizer, and resolves
 // collisions so two rows can never claim the same upstream name.
